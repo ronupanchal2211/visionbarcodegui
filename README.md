@@ -6,12 +6,26 @@ mis-configured (defaulted to "Data Matrix" and forced an ROI). This app is a cle
 known-good baseline you can run, compare against, and copy integration code from.
 
 ## What it does
-- **Open Image...** — load a BMP/PNG/JPG/TIFF and decode the **full image**.
-- **Batch Folder...** — decode every image in a folder; writes `vision_batch_results.txt`.
-- **Type** dropdown — defaults to **Any** (decodes DataMatrix + QR + 1D). Also Data Matrix / QR Code / 1D.
+- **Open Image...** — load a single BMP/PNG/JPG/TIFF and decode it.
+- **Load Folder...** — load every image in a folder and show the first one.
+- **Inspect** — decode the **current** image (only the ROI crop if one is drawn),
+  show the result, then advance to the next image. The button shows `Inspect (n/N)`
+  and disables at the end of the folder.
+- **ROI** — drag a rectangle on the preview; only that crop is sent to the library.
+  **Clear ROI** reverts to full-image. The ROI persists across images so you can
+  step a whole bank decoding the same region.
+- **Type** dropdown — defaults to **Any** (DataMatrix + QR + 1D). Also Data Matrix / QR Code / 1D.
 - **Preset** dropdown — Fast / Robust (default) / Bulk.
-- Shows decoded **text, format, center, orientation**, and the **ISO 15415 grade** for DataMatrix.
-- Live image preview on the left.
+- Each inspect shows decoded **text, format, center, orientation**, **decode time (ms)**,
+  and the **ISO 15415 grade** for DataMatrix.
+- Live image preview on the left with the ROI drawn.
+
+## Inspect workflow
+1. **Load Folder...** → first image appears in the preview.
+2. (optional) drag an ROI on the preview.
+3. Click **Inspect** → decodes the shown image (ROI only if set) → result + timing + grade,
+   then the preview advances to the next image.
+4. Repeat. Use **Open Image...** to drop back to single-image mode.
 
 ## Why it works (the things that broke the other GUI)
 1. Barcode type **defaults to "Any"**, not "Data Matrix".

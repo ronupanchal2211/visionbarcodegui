@@ -227,14 +227,20 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
 // ------------------------------ GUI ------------------------------
 
 enum {
-    IDC_OPEN = 1001, IDC_BATCH, IDC_TYPE, IDC_PRESET, IDC_RESULTS, IDC_PATH, IDC_PREVIEW,
-    IDC_CLEARROI, IDC_ROISTATUS
+    IDC_OPEN = 1001, IDC_LOADFOLDER, IDC_INSPECT, IDC_TYPE, IDC_PRESET, IDC_RESULTS,
+    IDC_PATH, IDC_PREVIEW, IDC_CLEARROI, IDC_ROISTATUS
 };
 
 HWND g_hType = nullptr, g_hPreset = nullptr, g_hResults = nullptr, g_hPath = nullptr;
-HWND g_hRoiStatus = nullptr;
+HWND g_hRoiStatus = nullptr, g_hInspect = nullptr;
 std::vector<uint8_t> g_curBgra; int g_curW = 0, g_curH = 0;
 std::wstring g_curPath;
+
+// Folder inspection queue: images loaded from a folder, stepped one-by-one.
+std::vector<std::wstring> g_files;
+int g_idx = -1;   // index of the currently displayed image (-1 = none)
+
+void UpdateInspectButton();   // forward declaration
 
 // ROI in IMAGE pixel coordinates; applied to single + batch decode when valid.
 RECT g_roiImg{ 0, 0, 0, 0 };
@@ -268,8 +274,8 @@ std::string FormatMs(double ms) {
     char b[32]; snprintf(b, sizeof(b), "%.2f ms", ms); return b;
 }
 
-void DoDecodeCurrent() {
-    if (g_curBgra.empty()) { SetResults("Open an image first."); return; }
+void DoDecodeCurrent(const std::string& prefix = "") {
+    if (g_curBgra.empty()) { SetResults("Open an image or load a folder first."); return; }
     int ti = (int)SendMessageW(g_hType, CB_GETCURSEL, 0, 0);
     int pi = (int)SendMessageW(g_hPreset, CB_GETCURSEL, 0, 0);
 
@@ -289,7 +295,8 @@ void DoDecodeCurrent() {
     }
 
     DecodeOutput o = DecodeBuffer(*buf, useW, useH, ti, pi);
-    std::string header = "File: " + Narrow(g_curPath) + "\r\n";
+    std::string header = prefix;
+    header += "File: " + Narrow(g_curPath) + "\r\n";
     header += "Size: " + std::to_string(g_curW) + " x " + std::to_string(g_curH) + "\r\n";
     header += roiLine;
     header += "Time: " + FormatMs(o.timeMs) + "\r\n";
@@ -315,6 +322,9 @@ void DoOpenImage(HWND hwnd) {
         return;
     }
     g_curPath = file;
+    g_files.clear();          // leave folder-stepping mode
+    g_idx = -1;
+    UpdateInspectButton();
     SetWindowTextW(g_hPath, file);
     InvalidateRect(hwnd, nullptr, TRUE);
     DoDecodeCurrent();
@@ -338,10 +348,39 @@ bool ListImagesInFolder(const std::wstring& dir, std::vector<std::wstring>& out)
     return !out.empty();
 }
 
-void DoBatch(HWND hwnd) {
+void UpdateInspectButton() {
+    if (!g_hInspect) return;
+    bool more = (!g_files.empty() && g_idx >= 0 && g_idx < (int)g_files.size());
+    wchar_t buf[64];
+    if (!g_files.empty())
+        swprintf(buf, 64, L"Inspect  (%d/%d)", g_idx + 1, (int)g_files.size());
+    else
+        swprintf(buf, 64, L"Inspect");
+    SetWindowTextW(g_hInspect, buf);
+    EnableWindow(g_hInspect, more ? TRUE : FALSE);
+}
+
+// Load image g_files[g_idx] into the preview (no decode yet).
+bool ShowFolderImage(HWND hwnd) {
+    if (g_idx < 0 || g_idx >= (int)g_files.size()) return false;
+    if (!LoadImageBgra(g_files[g_idx], g_curBgra, g_curW, g_curH)) {
+        g_curBgra.clear();
+        SetResults("Failed to load image: " + Narrow(g_files[g_idx]));
+        return false;
+    }
+    g_curPath = g_files[g_idx];
+    wchar_t title[MAX_PATH + 32];
+    swprintf(title, MAX_PATH + 32, L"[%d/%d] %s", g_idx + 1, (int)g_files.size(), g_curPath.c_str());
+    SetWindowTextW(g_hPath, title);
+    UpdateInspectButton();
+    InvalidateRect(hwnd, nullptr, TRUE);
+    return true;
+}
+
+void DoLoadFolder(HWND hwnd) {
     BROWSEINFOW bi{};
     bi.hwndOwner = hwnd;
-    bi.lpszTitle = L"Select a folder of images to batch-decode";
+    bi.lpszTitle = L"Select a folder of images to inspect";
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
     if (!pidl) return;
@@ -350,58 +389,43 @@ void DoBatch(HWND hwnd) {
     CoTaskMemFree(pidl);
     if (!dir[0]) return;
 
-    std::vector<std::wstring> files;
-    if (!ListImagesInFolder(dir, files)) { SetResults("No images found in folder."); return; }
+    g_files.clear();
+    g_idx = -1;
+    if (!ListImagesInFolder(dir, g_files)) {
+        UpdateInspectButton();
+        SetResults("No images found in folder:\r\n" + Narrow(dir));
+        return;
+    }
+    g_idx = 0;
+    ShowFolderImage(hwnd);
+    SetResults("Loaded " + std::to_string((int)g_files.size()) +
+               " images from:\r\n" + Narrow(dir) +
+               "\r\n\r\nClick \"Inspect\" to decode the current image and advance to the next.\r\n"
+               "Draw an ROI on the preview to decode only that crop.");
+}
 
-    int ti = (int)SendMessageW(g_hType, CB_GETCURSEL, 0, 0);
-    int pi = (int)SendMessageW(g_hPreset, CB_GETCURSEL, 0, 0);
+// Decode the currently displayed image, then advance to the next one.
+void DoInspect(HWND hwnd) {
+    if (g_curBgra.empty()) {
+        if (!g_files.empty() && g_idx >= 0) { ShowFolderImage(hwnd); }
+        else { SetResults("Load a folder (or open an image) first."); return; }
+    }
+    std::string prefix;
+    if (!g_files.empty())
+        prefix = "Image " + std::to_string(g_idx + 1) + " / " +
+                 std::to_string((int)g_files.size()) + "\r\n";
 
-    int decoded = 0;
-    double totalMs = 0.0;
-    std::wstring outPath = std::wstring(dir) + L"\\vision_batch_results.txt";
-    std::string full = "VisionBarcode batch results\r\n";
-    full += g_roiValid
-        ? ("ROI applied to every image: " + std::to_string(g_roiImg.left) + "," +
-           std::to_string(g_roiImg.top) + "  " +
-           std::to_string(g_roiImg.right - g_roiImg.left) + "x" +
-           std::to_string(g_roiImg.bottom - g_roiImg.top) + " px\r\n\r\n")
-        : "ROI: full image\r\n\r\n";
+    DoDecodeCurrent(prefix);
 
-    for (const auto& f : files) {
-        std::vector<uint8_t> bgra; int w = 0, hh = 0;
-        std::string name = Narrow(f);
-        if (!LoadImageBgra(f, bgra, w, hh)) { full += "[LOAD-FAIL] " + name + "\r\n"; continue; }
-
-        // Apply the same ROI (image pixel coords, clamped) to each image.
-        const std::vector<uint8_t>* buf = &bgra; int useW = w, useH = hh;
-        std::vector<uint8_t> cropped;
-        if (g_roiValid && CropBgra(bgra, w, hh, g_roiImg, cropped, useW, useH))
-            buf = &cropped;
-
-        DecodeOutput o = DecodeBuffer(*buf, useW, useH, ti, pi);
-        totalMs += o.timeMs;
-        if (o.ok) {
-            decoded++;
-            size_t tpos = o.report.find("Text: ");
-            std::string text = (tpos != std::string::npos)
-                ? o.report.substr(tpos + 6, o.report.find("\r\n", tpos) - (tpos + 6)) : "";
-            full += "[OK]   " + name + "  (" + FormatMs(o.timeMs) + ")  =>  " + text + "\r\n";
+    // Advance to the next image so the following Inspect handles it.
+    if (!g_files.empty()) {
+        if (g_idx + 1 < (int)g_files.size()) {
+            g_idx++;
+            ShowFolderImage(hwnd);
         } else {
-            full += "[NO]   " + name + "  (" + FormatMs(o.timeMs) + ")\r\n";
+            UpdateInspectButton(); // disables at end
         }
     }
-    full += "\r\nDecoded " + std::to_string(decoded) + " / " + std::to_string((int)files.size());
-    if (!files.empty())
-        full += "   |   total " + FormatMs(totalMs) + ", avg " + FormatMs(totalMs / files.size());
-    full += "\r\n";
-
-    // write report
-    HANDLE fh = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (fh != INVALID_HANDLE_VALUE) {
-        DWORD wr = 0; WriteFile(fh, full.data(), (DWORD)full.size(), &wr, nullptr); CloseHandle(fh);
-        full += "\r\nReport written to: " + Narrow(outPath) + "\r\n";
-    }
-    SetResults(full);
 }
 
 void PaintPreview(HWND hwnd) {
@@ -475,19 +499,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
             return c;
         };
-        mk(L"BUTTON", L"Open Image...", BS_PUSHBUTTON, 10, 10, 120, 28, IDC_OPEN);
-        mk(L"BUTTON", L"Batch Folder...", BS_PUSHBUTTON, 140, 10, 120, 28, IDC_BATCH);
+        mk(L"BUTTON", L"Open Image...", BS_PUSHBUTTON, 10, 10, 100, 28, IDC_OPEN);
+        mk(L"BUTTON", L"Load Folder...", BS_PUSHBUTTON, 115, 10, 100, 28, IDC_LOADFOLDER);
+        g_hInspect = mk(L"BUTTON", L"Inspect", BS_PUSHBUTTON | BS_DEFPUSHBUTTON, 220, 10, 90, 28, IDC_INSPECT);
 
-        mk(L"STATIC", L"Type:", SS_RIGHT, 270, 16, 40, 18, 0);
-        g_hType = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 315, 12, 120, 200, IDC_TYPE);
+        mk(L"STATIC", L"Type:", SS_RIGHT, 318, 16, 38, 18, 0);
+        g_hType = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 358, 12, 110, 200, IDC_TYPE);
         SendMessageW(g_hType, CB_ADDSTRING, 0, (LPARAM)L"Any");
         SendMessageW(g_hType, CB_ADDSTRING, 0, (LPARAM)L"Data Matrix");
         SendMessageW(g_hType, CB_ADDSTRING, 0, (LPARAM)L"QR Code");
         SendMessageW(g_hType, CB_ADDSTRING, 0, (LPARAM)L"1D");
         SendMessageW(g_hType, CB_SETCURSEL, 0, 0); // default Any
 
-        mk(L"STATIC", L"Preset:", SS_RIGHT, 445, 16, 50, 18, 0);
-        g_hPreset = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 500, 12, 110, 200, IDC_PRESET);
+        mk(L"STATIC", L"Preset:", SS_RIGHT, 478, 16, 46, 18, 0);
+        g_hPreset = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 526, 12, 100, 200, IDC_PRESET);
         SendMessageW(g_hPreset, CB_ADDSTRING, 0, (LPARAM)L"Fast");
         SendMessageW(g_hPreset, CB_ADDSTRING, 0, (LPARAM)L"Robust");
         SendMessageW(g_hPreset, CB_ADDSTRING, 0, (LPARAM)L"Bulk");
@@ -502,10 +527,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         420, 110, 360, 380, IDC_RESULTS);
 
         UpdateRoiStatus();
+        UpdateInspectButton();
         std::string banner = g_api.ok
             ? ("VisionBarcode " + std::string(g_api.version()) +
-               " loaded.\r\nOpen an image to decode (defaults to Any / Robust).\r\n"
-               "Drag a rectangle on the preview to set an ROI; only that crop is decoded.")
+               " loaded.\r\n\r\n"
+               "1) \"Load Folder...\" to load all images (or \"Open Image...\" for one).\r\n"
+               "2) Optionally drag a rectangle on the preview to set an ROI.\r\n"
+               "3) Click \"Inspect\" to decode the current image (ROI only if set) and advance.\r\n"
+               "Type defaults to Any; results show timing and DataMatrix grading.")
             : g_api.loadError;
         SetResults(banner);
         return 0;
@@ -550,8 +579,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
-        case IDC_OPEN:  DoOpenImage(hwnd); break;
-        case IDC_BATCH: DoBatch(hwnd); break;
+        case IDC_OPEN:       DoOpenImage(hwnd); break;
+        case IDC_LOADFOLDER: DoLoadFolder(hwnd); break;
+        case IDC_INSPECT:    DoInspect(hwnd); break;
         case IDC_CLEARROI:
             g_roiValid = false; UpdateRoiStatus();
             InvalidateRect(hwnd, nullptr, TRUE);
