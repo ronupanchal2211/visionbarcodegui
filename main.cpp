@@ -16,6 +16,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
@@ -139,7 +140,26 @@ struct DecodeOutput {
     bool ok = false;
     std::string report;     // multi-line, UTF-8
     int symbolCount = 0;
+    double timeMs = 0.0;    // decode + grade wall time
 };
+
+// Crop a packed BGRA buffer to an image-space rectangle (clamped). Returns false
+// if the rectangle does not overlap the image.
+bool CropBgra(const std::vector<uint8_t>& src, int w, int h, RECT roi,
+              std::vector<uint8_t>& out, int& ow, int& oh) {
+    int x0 = std::max(0, (int)std::min(roi.left, roi.right));
+    int y0 = std::max(0, (int)std::min(roi.top, roi.bottom));
+    int x1 = std::min(w, (int)std::max(roi.left, roi.right));
+    int y1 = std::min(h, (int)std::max(roi.top, roi.bottom));
+    ow = x1 - x0; oh = y1 - y0;
+    if (ow < 4 || oh < 4) return false;
+    out.resize((size_t)ow * oh * 4);
+    for (int y = 0; y < oh; ++y) {
+        const uint8_t* s = src.data() + ((size_t)(y0 + y) * w + x0) * 4;
+        memcpy(out.data() + (size_t)y * ow * 4, s, (size_t)ow * 4);
+    }
+    return true;
+}
 
 DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
                           int typeIndex, int presetIndex /*0 fast,1 robust,2 bulk*/) {
@@ -165,8 +185,15 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
 
     const int32_t stride = w * 4; // packed BGRA
     std::vector<vb_barcode> res(bulk ? 16 : 1);
+
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
     const int n = g_api.decodeEx(bgra.data(), w, h, stride, VB_PIX_BGRA8,
                                  &opt, res.data(), (int32_t)res.size());
+    QueryPerformanceCounter(&t1);
+    r.timeMs = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+
     if (n < 0)  { r.report = "vb_decode_ex returned -1 (invalid arguments)."; return r; }
     if (n == 0) { r.report = "No barcode decoded."; return r; }
 
@@ -200,24 +227,72 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
 // ------------------------------ GUI ------------------------------
 
 enum {
-    IDC_OPEN = 1001, IDC_BATCH, IDC_TYPE, IDC_PRESET, IDC_RESULTS, IDC_PATH, IDC_PREVIEW
+    IDC_OPEN = 1001, IDC_BATCH, IDC_TYPE, IDC_PRESET, IDC_RESULTS, IDC_PATH, IDC_PREVIEW,
+    IDC_CLEARROI, IDC_ROISTATUS
 };
 
 HWND g_hType = nullptr, g_hPreset = nullptr, g_hResults = nullptr, g_hPath = nullptr;
+HWND g_hRoiStatus = nullptr;
 std::vector<uint8_t> g_curBgra; int g_curW = 0, g_curH = 0;
 std::wstring g_curPath;
 
+// ROI in IMAGE pixel coordinates; applied to single + batch decode when valid.
+RECT g_roiImg{ 0, 0, 0, 0 };
+bool g_roiValid = false;
+
+// Preview transform (image -> client) computed in PaintPreview, used for mouse mapping.
+double g_pvScale = 1.0;
+int    g_pvDx = 0, g_pvDy = 0;       // top-left of drawn image in client coords
+RECT   g_pvArea{ 0, 0, 0, 0 };       // preview frame in client coords
+
+// Active mouse drag (client coords).
+bool   g_dragging = false;
+POINT  g_dragStart{ 0, 0 }, g_dragCur{ 0, 0 };
+
+void UpdateRoiStatus() {
+    wchar_t buf[160];
+    if (g_roiValid)
+        swprintf(buf, 160, L"ROI: %ld,%ld  %ldx%ld px  (decodes ROI only)",
+                 g_roiImg.left, g_roiImg.top,
+                 g_roiImg.right - g_roiImg.left, g_roiImg.bottom - g_roiImg.top);
+    else
+        swprintf(buf, 160, L"ROI: none (decodes full image). Drag on the preview to set one.");
+    if (g_hRoiStatus) SetWindowTextW(g_hRoiStatus, buf);
+}
+
 void SetResults(const std::string& utf8) {
     SetWindowTextW(g_hResults, Widen(utf8).c_str());
+}
+
+std::string FormatMs(double ms) {
+    char b[32]; snprintf(b, sizeof(b), "%.2f ms", ms); return b;
 }
 
 void DoDecodeCurrent() {
     if (g_curBgra.empty()) { SetResults("Open an image first."); return; }
     int ti = (int)SendMessageW(g_hType, CB_GETCURSEL, 0, 0);
     int pi = (int)SendMessageW(g_hPreset, CB_GETCURSEL, 0, 0);
-    DecodeOutput o = DecodeBuffer(g_curBgra, g_curW, g_curH, ti, pi);
+
+    // Crop to ROI if the user drew one; otherwise decode the whole image.
+    const std::vector<uint8_t>* buf = &g_curBgra;
+    int useW = g_curW, useH = g_curH;
+    std::vector<uint8_t> cropped;
+    std::string roiLine = "ROI: full image\r\n";
+    if (g_roiValid) {
+        if (CropBgra(g_curBgra, g_curW, g_curH, g_roiImg, cropped, useW, useH)) {
+            buf = &cropped;
+            roiLine = "ROI: " + std::to_string(g_roiImg.left) + "," + std::to_string(g_roiImg.top) +
+                      "  " + std::to_string(useW) + "x" + std::to_string(useH) + " px (cropped)\r\n";
+        } else {
+            roiLine = "ROI: invalid (too small / off image) — decoded full image\r\n";
+        }
+    }
+
+    DecodeOutput o = DecodeBuffer(*buf, useW, useH, ti, pi);
     std::string header = "File: " + Narrow(g_curPath) + "\r\n";
     header += "Size: " + std::to_string(g_curW) + " x " + std::to_string(g_curH) + "\r\n";
+    header += roiLine;
+    header += "Time: " + FormatMs(o.timeMs) + "\r\n";
     header += std::string("Result: ") + (o.ok ? "DECODED " + std::to_string(o.symbolCount) : "NO READ") + "\r\n";
     header += "------------------------------------------------------------\r\n";
     SetResults(header + o.report);
@@ -282,26 +357,43 @@ void DoBatch(HWND hwnd) {
     int pi = (int)SendMessageW(g_hPreset, CB_GETCURSEL, 0, 0);
 
     int decoded = 0;
+    double totalMs = 0.0;
     std::wstring outPath = std::wstring(dir) + L"\\vision_batch_results.txt";
-    std::string full = "VisionBarcode batch results\r\n\r\n";
+    std::string full = "VisionBarcode batch results\r\n";
+    full += g_roiValid
+        ? ("ROI applied to every image: " + std::to_string(g_roiImg.left) + "," +
+           std::to_string(g_roiImg.top) + "  " +
+           std::to_string(g_roiImg.right - g_roiImg.left) + "x" +
+           std::to_string(g_roiImg.bottom - g_roiImg.top) + " px\r\n\r\n")
+        : "ROI: full image\r\n\r\n";
 
     for (const auto& f : files) {
         std::vector<uint8_t> bgra; int w = 0, hh = 0;
         std::string name = Narrow(f);
         if (!LoadImageBgra(f, bgra, w, hh)) { full += "[LOAD-FAIL] " + name + "\r\n"; continue; }
-        DecodeOutput o = DecodeBuffer(bgra, w, hh, ti, pi);
+
+        // Apply the same ROI (image pixel coords, clamped) to each image.
+        const std::vector<uint8_t>* buf = &bgra; int useW = w, useH = hh;
+        std::vector<uint8_t> cropped;
+        if (g_roiValid && CropBgra(bgra, w, hh, g_roiImg, cropped, useW, useH))
+            buf = &cropped;
+
+        DecodeOutput o = DecodeBuffer(*buf, useW, useH, ti, pi);
+        totalMs += o.timeMs;
         if (o.ok) {
             decoded++;
-            // first symbol text only for the summary line
             size_t tpos = o.report.find("Text: ");
             std::string text = (tpos != std::string::npos)
                 ? o.report.substr(tpos + 6, o.report.find("\r\n", tpos) - (tpos + 6)) : "";
-            full += "[OK]   " + name + "  =>  " + text + "\r\n";
+            full += "[OK]   " + name + "  (" + FormatMs(o.timeMs) + ")  =>  " + text + "\r\n";
         } else {
-            full += "[NO]   " + name + "\r\n";
+            full += "[NO]   " + name + "  (" + FormatMs(o.timeMs) + ")\r\n";
         }
     }
-    full += "\r\nDecoded " + std::to_string(decoded) + " / " + std::to_string((int)files.size()) + "\r\n";
+    full += "\r\nDecoded " + std::to_string(decoded) + " / " + std::to_string((int)files.size());
+    if (!files.empty())
+        full += "   |   total " + FormatMs(totalMs) + ", avg " + FormatMs(totalMs / files.size());
+    full += "\r\n";
 
     // write report
     HANDLE fh = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -316,12 +408,12 @@ void PaintPreview(HWND hwnd) {
     PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
     RECT rc; GetClientRect(hwnd, &rc);
     // preview area: left column below controls
-    RECT pv{ 10, 80, 410, rc.bottom - 10 };
+    RECT pv{ 10, 110, 410, rc.bottom - 10 };
+    g_pvArea = pv;
     FrameRect(hdc, &pv, (HBRUSH)GetStockObject(GRAY_BRUSH));
     if (!g_curBgra.empty()) {
         Gdiplus::Graphics gfx(hdc);
         gfx.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        // wrap our packed BGRA buffer in a Bitmap for drawing
         Gdiplus::Bitmap bmp(g_curW, g_curH, g_curW * 4, PixelFormat32bppARGB, g_curBgra.data());
         int aw = pv.right - pv.left - 2, ah = pv.bottom - pv.top - 2;
         double sx = (double)aw / g_curW, sy = (double)ah / g_curH;
@@ -329,8 +421,48 @@ void PaintPreview(HWND hwnd) {
         int dw = (int)(g_curW * s), dh = (int)(g_curH * s);
         int dx = pv.left + 1 + (aw - dw) / 2, dy = pv.top + 1 + (ah - dh) / 2;
         gfx.DrawImage(&bmp, dx, dy, dw, dh);
+
+        // store transform for mouse<->image mapping
+        g_pvScale = s; g_pvDx = dx; g_pvDy = dy;
+
+        // draw committed ROI (image coords -> client)
+        if (g_roiValid) {
+            int rx = dx + (int)(g_roiImg.left   * s);
+            int ry = dy + (int)(g_roiImg.top    * s);
+            int rr = dx + (int)(g_roiImg.right  * s);
+            int rb = dy + (int)(g_roiImg.bottom * s);
+            HPEN pen = CreatePen(PS_SOLID, 2, RGB(0, 170, 0));
+            HGDIOBJ oldP = SelectObject(hdc, pen);
+            HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, rx, ry, rr, rb);
+            SelectObject(hdc, oldP); SelectObject(hdc, oldB); DeleteObject(pen);
+        }
+    }
+    // draw live drag rectangle (client coords)
+    if (g_dragging) {
+        HPEN pen = CreatePen(PS_DOT, 1, RGB(220, 0, 0));
+        HGDIOBJ oldP = SelectObject(hdc, pen);
+        HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, g_dragStart.x, g_dragStart.y, g_dragCur.x, g_dragCur.y);
+        SelectObject(hdc, oldP); SelectObject(hdc, oldB); DeleteObject(pen);
     }
     EndPaint(hwnd, &ps);
+}
+
+// Map a client point to image pixel coords using the stored preview transform.
+bool ClientToImage(POINT p, int& ix, int& iy) {
+    if (g_curBgra.empty() || g_pvScale <= 0) return false;
+    ix = (int)((p.x - g_pvDx) / g_pvScale);
+    iy = (int)((p.y - g_pvDy) / g_pvScale);
+    ix = std::max(0, std::min(g_curW, ix));
+    iy = std::max(0, std::min(g_curH, iy));
+    return true;
+}
+
+bool PointInPreviewImage(POINT p) {
+    if (g_curBgra.empty()) return false;
+    int iw = (int)(g_curW * g_pvScale), ih = (int)(g_curH * g_pvScale);
+    return p.x >= g_pvDx && p.x <= g_pvDx + iw && p.y >= g_pvDy && p.y <= g_pvDy + ih;
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -363,26 +495,68 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         g_hPath = mk(L"EDIT", L"", ES_AUTOHSCROLL | ES_READONLY | WS_BORDER, 10, 48, 600, 24, IDC_PATH);
 
-        g_hResults = mk(L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_HSCROLL | WS_BORDER,
-                        420, 80, 360, 400, IDC_RESULTS);
+        mk(L"BUTTON", L"Clear ROI", BS_PUSHBUTTON, 10, 80, 90, 24, IDC_CLEARROI);
+        g_hRoiStatus = mk(L"STATIC", L"", SS_LEFT, 110, 84, 500, 20, IDC_ROISTATUS);
 
+        g_hResults = mk(L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_HSCROLL | WS_BORDER,
+                        420, 110, 360, 380, IDC_RESULTS);
+
+        UpdateRoiStatus();
         std::string banner = g_api.ok
-            ? ("VisionBarcode " + std::string(g_api.version()) + " loaded.\r\nOpen an image to decode (defaults to Any / Robust).")
+            ? ("VisionBarcode " + std::string(g_api.version()) +
+               " loaded.\r\nOpen an image to decode (defaults to Any / Robust).\r\n"
+               "Drag a rectangle on the preview to set an ROI; only that crop is decoded.")
             : g_api.loadError;
         SetResults(banner);
         return 0;
     }
     case WM_SIZE: {
         RECT rc; GetClientRect(hwnd, &rc);
-        MoveWindow(g_hResults, 420, 80, rc.right - 430, rc.bottom - 90, TRUE);
+        MoveWindow(g_hResults, 420, 110, rc.right - 430, rc.bottom - 120, TRUE);
         MoveWindow(g_hPath, 10, 48, rc.right - 20, 24, TRUE);
         InvalidateRect(hwnd, nullptr, TRUE);
         return 0;
     }
+    case WM_LBUTTONDOWN: {
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (PointInPreviewImage(p)) {
+            g_dragging = true;
+            g_dragStart = g_dragCur = p;
+            SetCapture(hwnd);
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (g_dragging) {
+            g_dragCur.x = GET_X_LPARAM(lp); g_dragCur.y = GET_Y_LPARAM(lp);
+            InvalidateRect(hwnd, &g_pvArea, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (g_dragging) {
+            g_dragging = false;
+            ReleaseCapture();
+            int ix0, iy0, ix1, iy1;
+            ClientToImage(g_dragStart, ix0, iy0);
+            ClientToImage(g_dragCur,   ix1, iy1);
+            RECT r{ std::min(ix0, ix1), std::min(iy0, iy1), std::max(ix0, ix1), std::max(iy0, iy1) };
+            if (r.right - r.left >= 4 && r.bottom - r.top >= 4) {
+                g_roiImg = r; g_roiValid = true;
+            }
+            UpdateRoiStatus();
+            InvalidateRect(hwnd, nullptr, TRUE);
+            if (g_roiValid) DoDecodeCurrent();
+        }
+        return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case IDC_OPEN:  DoOpenImage(hwnd); break;
         case IDC_BATCH: DoBatch(hwnd); break;
+        case IDC_CLEARROI:
+            g_roiValid = false; UpdateRoiStatus();
+            InvalidateRect(hwnd, nullptr, TRUE);
+            if (!g_curBgra.empty()) DoDecodeCurrent();
+            break;
         case IDC_TYPE:
         case IDC_PRESET:
             if (HIWORD(wp) == CBN_SELCHANGE && !g_curBgra.empty()) DoDecodeCurrent();
