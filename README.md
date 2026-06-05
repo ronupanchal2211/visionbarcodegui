@@ -8,9 +8,10 @@ known-good baseline you can run, compare against, and copy integration code from
 ## What it does
 - **Open Image...** — load a single BMP/PNG/JPG/TIFF and decode it.
 - **Load Folder...** — load every image in a folder and show the first one.
-- **Inspect** — decode the **current** image (only the ROI crop if one is drawn),
-  show the result, then advance to the next image. The button shows `Inspect (n/N)`
-  and disables at the end of the folder.
+- **Inspect** — **automatically runs through every loaded image**, decoding each one
+  (only the ROI crop if one is drawn), updating the preview live, and at the end
+  **writes `vision_inspect_results.txt`** into the folder with per-image results plus
+  totals (total / accepted / rejected / average time / grade distribution).
 - **ROI** — drag a rectangle on the preview; only that crop is sent to the library.
   **Clear ROI** reverts to full-image. The ROI persists across images so you can
   step a whole bank decoding the same region.
@@ -22,10 +23,31 @@ known-good baseline you can run, compare against, and copy integration code from
 
 ## Inspect workflow
 1. **Load Folder...** → first image appears in the preview.
-2. (optional) drag an ROI on the preview.
-3. Click **Inspect** → decodes the shown image (ROI only if set) → result + timing + grade,
-   then the preview advances to the next image.
-4. Repeat. Use **Open Image...** to drop back to single-image mode.
+2. (optional) drag an ROI on the preview (applied to every image).
+3. Click **Inspect** → it auto-steps through all images, decoding each (ROI only if set),
+   updating the preview live, and writes `vision_inspect_results.txt` in the folder.
+4. The results pane shows the summary (total / accepted / rejected / average time /
+   grade counts) followed by the per-image lines.
+
+### Report format (`vision_inspect_results.txt`)
+```
+================ VisionBarcode inspection report ================
+Folder      : E:\ImageBank\...
+ROI: full image
+Type        : Any
+----------------------------------------------------------------
+Total images: 102
+Accepted    : 95
+Rejected    : 7
+Total time  : 412.83 ms
+Average time: 4.05 ms
+Grades      : A=80  B=10  C=4  D=1  F=0   (graded 95)
+================================================================
+
+[OK]  ...\img001.bmp  (3.91 ms)  DataMatrix  grade=A  =>  <decoded text>
+[NO]  ...\img002.bmp  (6.10 ms)
+...
+```
 
 ## Why it works (the things that broke the other GUI)
 1. Barcode type **defaults to "Any"**, not "Data Matrix".

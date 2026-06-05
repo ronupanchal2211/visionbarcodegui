@@ -138,9 +138,12 @@ vb_symbol_type ResolveType(int comboIndex) {
 
 struct DecodeOutput {
     bool ok = false;
-    std::string report;     // multi-line, UTF-8
+    std::string report;       // multi-line, UTF-8
     int symbolCount = 0;
-    double timeMs = 0.0;    // decode + grade wall time
+    double timeMs = 0.0;      // decode wall time
+    std::string firstText;    // text of the first symbol
+    std::string firstFormat;  // format of the first symbol
+    int gradeOverall = -1;    // 0..4 for DataMatrix, -1 = n/a
 };
 
 // Crop a packed BGRA buffer to an image-space rectangle (clamped). Returns false
@@ -199,6 +202,8 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
 
     r.ok = true;
     r.symbolCount = n;
+    r.firstText = res[0].text;
+    r.firstFormat = res[0].format;
     for (int i = 0; i < n; ++i) {
         const vb_barcode& b = res[i];
         r.report += "[" + std::to_string(i + 1) + "] " + b.format + "\r\n";
@@ -211,6 +216,7 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
         if (std::string(b.format) == "DataMatrix") {
             vb_grade g{};
             if (g_api.gradeEx(bgra.data(), w, h, stride, VB_PIX_BGRA8, &g) == 1 && g.valid) {
+                if (i == 0) r.gradeOverall = g.overall;
                 r.report += "    Grade: " + GradeLetter(g.overall) + " (" +
                             std::to_string(g.overall) + "/4)  " +
                             std::to_string(g.rows) + "x" + std::to_string(g.cols) +
@@ -274,16 +280,12 @@ std::string FormatMs(double ms) {
     char b[32]; snprintf(b, sizeof(b), "%.2f ms", ms); return b;
 }
 
-void DoDecodeCurrent(const std::string& prefix = "") {
-    if (g_curBgra.empty()) { SetResults("Open an image or load a folder first."); return; }
-    int ti = (int)SendMessageW(g_hType, CB_GETCURSEL, 0, 0);
-    int pi = (int)SendMessageW(g_hPreset, CB_GETCURSEL, 0, 0);
-
-    // Crop to ROI if the user drew one; otherwise decode the whole image.
+// Decode the currently loaded image, cropping to the ROI if one is set.
+DecodeOutput DecodeCurrentWithRoi(int ti, int pi, std::string& roiLine) {
     const std::vector<uint8_t>* buf = &g_curBgra;
     int useW = g_curW, useH = g_curH;
     std::vector<uint8_t> cropped;
-    std::string roiLine = "ROI: full image\r\n";
+    roiLine = "ROI: full image\r\n";
     if (g_roiValid) {
         if (CropBgra(g_curBgra, g_curW, g_curH, g_roiImg, cropped, useW, useH)) {
             buf = &cropped;
@@ -293,8 +295,16 @@ void DoDecodeCurrent(const std::string& prefix = "") {
             roiLine = "ROI: invalid (too small / off image) — decoded full image\r\n";
         }
     }
+    return DecodeBuffer(*buf, useW, useH, ti, pi);  // cropped outlives the decode call
+}
 
-    DecodeOutput o = DecodeBuffer(*buf, useW, useH, ti, pi);
+void DoDecodeCurrent(const std::string& prefix = "") {
+    if (g_curBgra.empty()) { SetResults("Open an image or load a folder first."); return; }
+    int ti = (int)SendMessageW(g_hType, CB_GETCURSEL, 0, 0);
+    int pi = (int)SendMessageW(g_hPreset, CB_GETCURSEL, 0, 0);
+
+    std::string roiLine;
+    DecodeOutput o = DecodeCurrentWithRoi(ti, pi, roiLine);
     std::string header = prefix;
     header += "File: " + Narrow(g_curPath) + "\r\n";
     header += "Size: " + std::to_string(g_curW) + " x " + std::to_string(g_curH) + "\r\n";
@@ -404,28 +414,116 @@ void DoLoadFolder(HWND hwnd) {
                "Draw an ROI on the preview to decode only that crop.");
 }
 
-// Decode the currently displayed image, then advance to the next one.
+std::wstring DirOf(const std::wstring& path) {
+    size_t p = path.find_last_of(L"\\/");
+    return (p == std::wstring::npos) ? L"." : path.substr(0, p);
+}
+
+// Inspect = run through every loaded image automatically, decode each (ROI only
+// if set), update the preview live, and write a full report to a text file.
 void DoInspect(HWND hwnd) {
-    if (g_curBgra.empty()) {
-        if (!g_files.empty() && g_idx >= 0) { ShowFolderImage(hwnd); }
-        else { SetResults("Load a folder (or open an image) first."); return; }
+    int ti = (int)SendMessageW(g_hType, CB_GETCURSEL, 0, 0);
+    int pi = (int)SendMessageW(g_hPreset, CB_GETCURSEL, 0, 0);
+
+    // Single-image mode: just decode the open image.
+    if (g_files.empty()) {
+        if (g_curBgra.empty()) { SetResults("Load a folder (or open an image) first."); return; }
+        DoDecodeCurrent();
+        return;
     }
-    std::string prefix;
-    if (!g_files.empty())
-        prefix = "Image " + std::to_string(g_idx + 1) + " / " +
-                 std::to_string((int)g_files.size()) + "\r\n";
 
-    DoDecodeCurrent(prefix);
+    const int total = (int)g_files.size();
+    int accepted = 0, rejected = 0;
+    double totalMs = 0.0;
+    int gradeCount[5] = { 0, 0, 0, 0, 0 };   // F,D,C,B,A
+    int gradeGraded = 0;
 
-    // Advance to the next image so the following Inspect handles it.
-    if (!g_files.empty()) {
-        if (g_idx + 1 < (int)g_files.size()) {
-            g_idx++;
-            ShowFolderImage(hwnd);
-        } else {
-            UpdateInspectButton(); // disables at end
+    std::string roiHdr = g_roiValid
+        ? ("ROI applied to every image: " + std::to_string(g_roiImg.left) + "," +
+           std::to_string(g_roiImg.top) + "  " +
+           std::to_string(g_roiImg.right - g_roiImg.left) + "x" +
+           std::to_string(g_roiImg.bottom - g_roiImg.top) + " px")
+        : "ROI: full image";
+
+    std::string rows;
+    EnableWindow(g_hInspect, FALSE);
+
+    for (int i = 0; i < total; ++i) {
+        g_idx = i;
+        std::string name = Narrow(g_files[i]);
+
+        if (!ShowFolderImage(hwnd)) {            // also repaints preview
+            rejected++;
+            rows += "[LOAD-FAIL] " + name + "\r\n";
+            continue;
         }
+        UpdateWindow(hwnd);                      // force the preview to redraw live
+
+        std::string roiLine;
+        DecodeOutput o = DecodeCurrentWithRoi(ti, pi, roiLine);
+        totalMs += o.timeMs;
+
+        std::string gradeStr;
+        if (o.gradeOverall >= 0 && o.gradeOverall <= 4) {
+            gradeCount[o.gradeOverall]++; gradeGraded++;
+            gradeStr = "  grade=" + GradeLetter(o.gradeOverall);
+        }
+
+        if (o.ok) {
+            accepted++;
+            rows += "[OK]  " + name + "  (" + FormatMs(o.timeMs) + ")  " +
+                    o.firstFormat + gradeStr + "  =>  " + o.firstText + "\r\n";
+        } else {
+            rejected++;
+            rows += "[NO]  " + name + "  (" + FormatMs(o.timeMs) + ")\r\n";
+        }
+
+        // live progress in the results pane
+        SetResults("Inspecting " + std::to_string(i + 1) + " / " + std::to_string(total) +
+                   "\r\nAccepted: " + std::to_string(accepted) +
+                   "   Rejected: " + std::to_string(rejected) + "\r\n\r\n" + rows);
     }
+
+    // ---- summary ----
+    const double avgMs = total ? totalMs / total : 0.0;
+    std::string summary;
+    summary += "================ VisionBarcode inspection report ================\r\n";
+    summary += "Folder      : " + Narrow(DirOf(g_files[0])) + "\r\n";
+    summary += roiHdr + "\r\n";
+    summary += "Type        : " +
+        std::string(ti == 1 ? "Data Matrix" : ti == 2 ? "QR Code" : ti == 3 ? "1D" : "Any") + "\r\n";
+    summary += "----------------------------------------------------------------\r\n";
+    summary += "Total images: " + std::to_string(total) + "\r\n";
+    summary += "Accepted    : " + std::to_string(accepted) + "\r\n";
+    summary += "Rejected    : " + std::to_string(rejected) + "\r\n";
+    summary += "Total time  : " + FormatMs(totalMs) + "\r\n";
+    summary += "Average time: " + FormatMs(avgMs) + "\r\n";
+    if (gradeGraded > 0) {
+        summary += "Grades      : A=" + std::to_string(gradeCount[4]) +
+                   "  B=" + std::to_string(gradeCount[3]) +
+                   "  C=" + std::to_string(gradeCount[2]) +
+                   "  D=" + std::to_string(gradeCount[1]) +
+                   "  F=" + std::to_string(gradeCount[0]) +
+                   "   (graded " + std::to_string(gradeGraded) + ")\r\n";
+    }
+    summary += "================================================================\r\n\r\n";
+
+    std::string full = summary + rows;
+
+    // write report next to the images
+    std::wstring outPath = DirOf(g_files[0]) + L"\\vision_inspect_results.txt";
+    HANDLE fh = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0; WriteFile(fh, full.data(), (DWORD)full.size(), &wr, nullptr); CloseHandle(fh);
+        full = summary + "Report written to:\r\n" + Narrow(outPath) + "\r\n\r\n" + rows;
+    } else {
+        full = summary + "(Could not write report file.)\r\n\r\n" + rows;
+    }
+
+    SetResults(full);
+    g_idx = total - 1;             // leave preview on the last image
+    UpdateInspectButton();
+    EnableWindow(g_hInspect, TRUE);
 }
 
 void PaintPreview(HWND hwnd) {
