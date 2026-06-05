@@ -246,6 +246,19 @@ std::wstring g_curPath;
 std::vector<std::wstring> g_files;
 int g_idx = -1;   // index of the currently displayed image (-1 = none)
 
+// Timer-paced inspection run state (so each image is visibly shown one by one).
+bool        g_running = false;
+int         g_runIdx = 0;
+int         g_runTi = 0, g_runPi = 0;
+int         g_accepted = 0, g_rejected = 0;
+double      g_totalMs = 0.0;
+int         g_gradeCount[5] = { 0, 0, 0, 0, 0 };  // F,D,C,B,A
+int         g_gradeGraded = 0;
+std::string g_rows;
+std::string g_roiHdr;
+const UINT  INSPECT_TIMER = 1;
+const UINT  INSPECT_INTERVAL_MS = 400;   // visible pace per image
+
 void UpdateInspectButton();   // forward declaration
 
 // ROI in IMAGE pixel coordinates; applied to single + batch decode when valid.
@@ -316,6 +329,7 @@ void DoDecodeCurrent(const std::string& prefix = "") {
 }
 
 void DoOpenImage(HWND hwnd) {
+    if (g_running) { KillTimer(hwnd, INSPECT_TIMER); g_running = false; }
     wchar_t file[MAX_PATH] = L"";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -360,14 +374,15 @@ bool ListImagesInFolder(const std::wstring& dir, std::vector<std::wstring>& out)
 
 void UpdateInspectButton() {
     if (!g_hInspect) return;
-    bool more = (!g_files.empty() && g_idx >= 0 && g_idx < (int)g_files.size());
     wchar_t buf[64];
-    if (!g_files.empty())
-        swprintf(buf, 64, L"Inspect  (%d/%d)", g_idx + 1, (int)g_files.size());
+    if (g_running)
+        swprintf(buf, 64, L"Stop  (%d/%d)", g_runIdx + 1, (int)g_files.size());
+    else if (!g_files.empty())
+        swprintf(buf, 64, L"Inspect  (%d)", (int)g_files.size());
     else
         swprintf(buf, 64, L"Inspect");
     SetWindowTextW(g_hInspect, buf);
-    EnableWindow(g_hInspect, more ? TRUE : FALSE);
+    EnableWindow(g_hInspect, (g_running || !g_files.empty() || !g_curBgra.empty()) ? TRUE : FALSE);
 }
 
 // Load image g_files[g_idx] into the preview (no decode yet).
@@ -388,6 +403,7 @@ bool ShowFolderImage(HWND hwnd) {
 }
 
 void DoLoadFolder(HWND hwnd) {
+    if (g_running) { KillTimer(hwnd, INSPECT_TIMER); g_running = false; }
     BROWSEINFOW bi{};
     bi.hwndOwner = hwnd;
     bi.lpszTitle = L"Select a folder of images to inspect";
@@ -419,111 +435,134 @@ std::wstring DirOf(const std::wstring& path) {
     return (p == std::wstring::npos) ? L"." : path.substr(0, p);
 }
 
-// Inspect = run through every loaded image automatically, decode each (ROI only
-// if set), update the preview live, and write a full report to a text file.
-void DoInspect(HWND hwnd) {
-    int ti = (int)SendMessageW(g_hType, CB_GETCURSEL, 0, 0);
-    int pi = (int)SendMessageW(g_hPreset, CB_GETCURSEL, 0, 0);
-
-    // Single-image mode: just decode the open image.
-    if (g_files.empty()) {
-        if (g_curBgra.empty()) { SetResults("Load a folder (or open an image) first."); return; }
-        DoDecodeCurrent();
-        return;
-    }
+void FinishInspect(HWND hwnd, bool stopped) {
+    KillTimer(hwnd, INSPECT_TIMER);
+    g_running = false;
 
     const int total = (int)g_files.size();
-    int accepted = 0, rejected = 0;
-    double totalMs = 0.0;
-    int gradeCount[5] = { 0, 0, 0, 0, 0 };   // F,D,C,B,A
-    int gradeGraded = 0;
+    const int processed = g_runIdx;            // images actually inspected
+    const double avgMs = processed ? g_totalMs / processed : 0.0;
 
-    std::string roiHdr = g_roiValid
+    std::string summary;
+    summary += "================ VisionBarcode inspection report ================\r\n";
+    summary += "Folder      : " + (g_files.empty() ? "" : Narrow(DirOf(g_files[0]))) + "\r\n";
+    summary += g_roiHdr + "\r\n";
+    summary += "Type        : " +
+        std::string(g_runTi == 1 ? "Data Matrix" : g_runTi == 2 ? "QR Code" : g_runTi == 3 ? "1D" : "Any") + "\r\n";
+    if (stopped) summary += "(stopped early by user)\r\n";
+    summary += "----------------------------------------------------------------\r\n";
+    summary += "Total images: " + std::to_string(total) + "\r\n";
+    summary += "Inspected   : " + std::to_string(processed) + "\r\n";
+    summary += "Accepted    : " + std::to_string(g_accepted) + "\r\n";
+    summary += "Rejected    : " + std::to_string(g_rejected) + "\r\n";
+    summary += "Total time  : " + FormatMs(g_totalMs) + "\r\n";
+    summary += "Average time: " + FormatMs(avgMs) + "\r\n";
+    if (g_gradeGraded > 0) {
+        summary += "Grades      : A=" + std::to_string(g_gradeCount[4]) +
+                   "  B=" + std::to_string(g_gradeCount[3]) +
+                   "  C=" + std::to_string(g_gradeCount[2]) +
+                   "  D=" + std::to_string(g_gradeCount[1]) +
+                   "  F=" + std::to_string(g_gradeCount[0]) +
+                   "   (graded " + std::to_string(g_gradeGraded) + ")\r\n";
+    }
+    summary += "================================================================\r\n\r\n";
+
+    std::string full = summary + g_rows;
+    if (!g_files.empty()) {
+        std::wstring outPath = DirOf(g_files[0]) + L"\\vision_inspect_results.txt";
+        HANDLE fh = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (fh != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0; WriteFile(fh, full.data(), (DWORD)full.size(), &wr, nullptr); CloseHandle(fh);
+            full = summary + "Report written to:\r\n" + Narrow(outPath) + "\r\n\r\n" + g_rows;
+        }
+    }
+    SetResults(full);
+    UpdateInspectButton();
+}
+
+// Process exactly one image (the current g_runIdx) and advance. Called per timer
+// tick so the user sees each image appear one by one.
+void InspectTick(HWND hwnd) {
+    if (!g_running) return;
+    const int total = (int)g_files.size();
+    if (g_runIdx >= total) { FinishInspect(hwnd, false); return; }
+
+    g_idx = g_runIdx;
+    std::string name = Narrow(g_files[g_runIdx]);
+
+    if (!ShowFolderImage(hwnd)) {        // loads + repaints the preview
+        g_rejected++;
+        g_rows += "[LOAD-FAIL] " + name + "\r\n";
+    } else {
+        UpdateWindow(hwnd);              // make sure this image is painted now
+
+        std::string roiLine;
+        DecodeOutput o = DecodeCurrentWithRoi(g_runTi, g_runPi, roiLine);  // decodes ROI crop
+        g_totalMs += o.timeMs;
+
+        std::string gradeStr;
+        if (o.gradeOverall >= 0 && o.gradeOverall <= 4) {
+            g_gradeCount[o.gradeOverall]++; g_gradeGraded++;
+            gradeStr = "  grade=" + GradeLetter(o.gradeOverall);
+        }
+        if (o.ok) {
+            g_accepted++;
+            g_rows += "[OK]  " + name + "  (" + FormatMs(o.timeMs) + ")  " +
+                      o.firstFormat + gradeStr + "  =>  " + o.firstText + "\r\n";
+        } else {
+            g_rejected++;
+            g_rows += "[NO]  " + name + "  (" + FormatMs(o.timeMs) + ")\r\n";
+        }
+
+        // live, current-image-first view
+        std::string head = "Inspecting " + std::to_string(g_runIdx + 1) + " / " +
+                           std::to_string(total) + "\r\n";
+        head += name + "\r\n" + roiLine;
+        head += "Time: " + FormatMs(o.timeMs) + "    " +
+                (o.ok ? "DECODED" + gradeStr : std::string("NO READ")) + "\r\n";
+        head += "Accepted: " + std::to_string(g_accepted) +
+                "   Rejected: " + std::to_string(g_rejected) + "\r\n";
+        head += "------------------------------------------------------------\r\n";
+        SetResults(head + g_rows);
+    }
+
+    g_runIdx++;
+    UpdateInspectButton();
+    if (g_runIdx >= total) FinishInspect(hwnd, false);
+}
+
+void StartInspect(HWND hwnd) {
+    g_running = true;
+    g_runIdx = 0;
+    g_runTi = (int)SendMessageW(g_hType, CB_GETCURSEL, 0, 0);
+    g_runPi = (int)SendMessageW(g_hPreset, CB_GETCURSEL, 0, 0);
+    g_accepted = g_rejected = g_gradeGraded = 0;
+    g_totalMs = 0.0;
+    for (int& c : g_gradeCount) c = 0;
+    g_rows.clear();
+    g_roiHdr = g_roiValid
         ? ("ROI applied to every image: " + std::to_string(g_roiImg.left) + "," +
            std::to_string(g_roiImg.top) + "  " +
            std::to_string(g_roiImg.right - g_roiImg.left) + "x" +
            std::to_string(g_roiImg.bottom - g_roiImg.top) + " px")
         : "ROI: full image";
 
-    std::string rows;
-    EnableWindow(g_hInspect, FALSE);
-
-    for (int i = 0; i < total; ++i) {
-        g_idx = i;
-        std::string name = Narrow(g_files[i]);
-
-        if (!ShowFolderImage(hwnd)) {            // also repaints preview
-            rejected++;
-            rows += "[LOAD-FAIL] " + name + "\r\n";
-            continue;
-        }
-        UpdateWindow(hwnd);                      // force the preview to redraw live
-
-        std::string roiLine;
-        DecodeOutput o = DecodeCurrentWithRoi(ti, pi, roiLine);
-        totalMs += o.timeMs;
-
-        std::string gradeStr;
-        if (o.gradeOverall >= 0 && o.gradeOverall <= 4) {
-            gradeCount[o.gradeOverall]++; gradeGraded++;
-            gradeStr = "  grade=" + GradeLetter(o.gradeOverall);
-        }
-
-        if (o.ok) {
-            accepted++;
-            rows += "[OK]  " + name + "  (" + FormatMs(o.timeMs) + ")  " +
-                    o.firstFormat + gradeStr + "  =>  " + o.firstText + "\r\n";
-        } else {
-            rejected++;
-            rows += "[NO]  " + name + "  (" + FormatMs(o.timeMs) + ")\r\n";
-        }
-
-        // live progress in the results pane
-        SetResults("Inspecting " + std::to_string(i + 1) + " / " + std::to_string(total) +
-                   "\r\nAccepted: " + std::to_string(accepted) +
-                   "   Rejected: " + std::to_string(rejected) + "\r\n\r\n" + rows);
-    }
-
-    // ---- summary ----
-    const double avgMs = total ? totalMs / total : 0.0;
-    std::string summary;
-    summary += "================ VisionBarcode inspection report ================\r\n";
-    summary += "Folder      : " + Narrow(DirOf(g_files[0])) + "\r\n";
-    summary += roiHdr + "\r\n";
-    summary += "Type        : " +
-        std::string(ti == 1 ? "Data Matrix" : ti == 2 ? "QR Code" : ti == 3 ? "1D" : "Any") + "\r\n";
-    summary += "----------------------------------------------------------------\r\n";
-    summary += "Total images: " + std::to_string(total) + "\r\n";
-    summary += "Accepted    : " + std::to_string(accepted) + "\r\n";
-    summary += "Rejected    : " + std::to_string(rejected) + "\r\n";
-    summary += "Total time  : " + FormatMs(totalMs) + "\r\n";
-    summary += "Average time: " + FormatMs(avgMs) + "\r\n";
-    if (gradeGraded > 0) {
-        summary += "Grades      : A=" + std::to_string(gradeCount[4]) +
-                   "  B=" + std::to_string(gradeCount[3]) +
-                   "  C=" + std::to_string(gradeCount[2]) +
-                   "  D=" + std::to_string(gradeCount[1]) +
-                   "  F=" + std::to_string(gradeCount[0]) +
-                   "   (graded " + std::to_string(gradeGraded) + ")\r\n";
-    }
-    summary += "================================================================\r\n\r\n";
-
-    std::string full = summary + rows;
-
-    // write report next to the images
-    std::wstring outPath = DirOf(g_files[0]) + L"\\vision_inspect_results.txt";
-    HANDLE fh = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (fh != INVALID_HANDLE_VALUE) {
-        DWORD wr = 0; WriteFile(fh, full.data(), (DWORD)full.size(), &wr, nullptr); CloseHandle(fh);
-        full = summary + "Report written to:\r\n" + Narrow(outPath) + "\r\n\r\n" + rows;
-    } else {
-        full = summary + "(Could not write report file.)\r\n\r\n" + rows;
-    }
-
-    SetResults(full);
-    g_idx = total - 1;             // leave preview on the last image
     UpdateInspectButton();
-    EnableWindow(g_hInspect, TRUE);
+    SetTimer(hwnd, INSPECT_TIMER, INSPECT_INTERVAL_MS, nullptr);
+    InspectTick(hwnd);   // show/process the first image immediately
+}
+
+// Inspect button: starts a paced run over the folder (or toggles Stop). For a
+// single open image it just decodes that one.
+void DoInspect(HWND hwnd) {
+    if (g_running) { FinishInspect(hwnd, true); return; }   // acts as Stop
+
+    if (g_files.empty()) {
+        if (g_curBgra.empty()) { SetResults("Load a folder (or open an image) first."); return; }
+        DoDecodeCurrent();
+        return;
+    }
+    StartInspect(hwnd);
 }
 
 void PaintPreview(HWND hwnd) {
@@ -691,8 +730,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         return 0;
+    case WM_TIMER:
+        if (wp == INSPECT_TIMER) InspectTick(hwnd);
+        return 0;
     case WM_PAINT: PaintPreview(hwnd); return 0;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_DESTROY: KillTimer(hwnd, INSPECT_TIMER); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
