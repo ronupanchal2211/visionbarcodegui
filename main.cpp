@@ -164,6 +164,11 @@ bool CropBgra(const std::vector<uint8_t>& src, int w, int h, RECT roi,
     return true;
 }
 
+// Decode time budget (ms) read from the GUI's "Timeout (ms)" box before each
+// decode; 0 = no limit. Declared here so DecodeBuffer (above the GUI globals)
+// can apply it.
+int g_decodeTimeoutMs = 0;
+
 DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
                           int typeIndex, int presetIndex /*0 fast,1 robust,2 bulk*/) {
     DecodeOutput r;
@@ -185,6 +190,7 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
     opt.exhaustiveBulk  = bulk ? 1 : 0;
     opt.threads         = 0;
     opt.minSymbolPx     = 30;
+    opt.timeoutMs       = g_decodeTimeoutMs;   // 0 = no limit
 
     const int32_t stride = w * 4; // packed BGRA
     std::vector<vb_barcode> res(bulk ? 16 : 1);
@@ -234,11 +240,24 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
 
 enum {
     IDC_OPEN = 1001, IDC_LOADFOLDER, IDC_INSPECT, IDC_TYPE, IDC_PRESET, IDC_RESULTS,
-    IDC_PATH, IDC_PREVIEW, IDC_CLEARROI, IDC_ROISTATUS
+    IDC_PATH, IDC_PREVIEW, IDC_CLEARROI, IDC_ROISTATUS, IDC_TIMEOUT
 };
 
 HWND g_hType = nullptr, g_hPreset = nullptr, g_hResults = nullptr, g_hPath = nullptr;
-HWND g_hRoiStatus = nullptr, g_hInspect = nullptr;
+HWND g_hRoiStatus = nullptr, g_hInspect = nullptr, g_hTimeout = nullptr;
+
+// Read the "Timeout (ms)" box (0/blank/invalid => no limit) into g_decodeTimeoutMs.
+inline void RefreshTimeout() {
+    if (!g_hTimeout) { g_decodeTimeoutMs = 0; return; }
+    wchar_t buf[32] = {0};
+    GetWindowTextW(g_hTimeout, buf, 31);
+    int v = _wtoi(buf);
+    g_decodeTimeoutMs = v > 0 ? v : 0;
+}
+
+// Preview rectangle and a flicker-free (no-erase) invalidate of just that area.
+inline RECT PreviewRect(HWND hwnd) { RECT rc; GetClientRect(hwnd, &rc); return RECT{ 10, 110, 410, rc.bottom - 10 }; }
+inline void InvalidatePreview(HWND hwnd) { RECT r = PreviewRect(hwnd); InvalidateRect(hwnd, &r, FALSE); }
 std::vector<uint8_t> g_curBgra; int g_curW = 0, g_curH = 0;
 std::wstring g_curPath;
 
@@ -313,6 +332,7 @@ DecodeOutput DecodeCurrentWithRoi(int ti, int pi, std::string& roiLine) {
 
 void DoDecodeCurrent(const std::string& prefix = "") {
     if (g_curBgra.empty()) { SetResults("Open an image or load a folder first."); return; }
+    RefreshTimeout();
     int ti = (int)SendMessageW(g_hType, CB_GETCURSEL, 0, 0);
     int pi = (int)SendMessageW(g_hPreset, CB_GETCURSEL, 0, 0);
 
@@ -350,7 +370,7 @@ void DoOpenImage(HWND hwnd) {
     g_idx = -1;
     UpdateInspectButton();
     SetWindowTextW(g_hPath, file);
-    InvalidateRect(hwnd, nullptr, TRUE);
+    InvalidatePreview(hwnd);
     DoDecodeCurrent();
 }
 
@@ -398,7 +418,7 @@ bool ShowFolderImage(HWND hwnd) {
     swprintf(title, MAX_PATH + 32, L"[%d/%d] %s", g_idx + 1, (int)g_files.size(), g_curPath.c_str());
     SetWindowTextW(g_hPath, title);
     UpdateInspectButton();
-    InvalidateRect(hwnd, nullptr, TRUE);
+    InvalidatePreview(hwnd);
     return true;
 }
 
@@ -534,6 +554,7 @@ void InspectTick(HWND hwnd) {
 void StartInspect(HWND hwnd) {
     g_running = true;
     g_runIdx = 0;
+    RefreshTimeout();
     g_runTi = (int)SendMessageW(g_hType, CB_GETCURSEL, 0, 0);
     g_runPi = (int)SendMessageW(g_hPreset, CB_GETCURSEL, 0, 0);
     g_accepted = g_rejected = g_gradeGraded = 0;
@@ -568,12 +589,22 @@ void DoInspect(HWND hwnd) {
 void PaintPreview(HWND hwnd) {
     PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
     RECT rc; GetClientRect(hwnd, &rc);
+    const int W = rc.right - rc.left, H = rc.bottom - rc.top;
+
+    // Double-buffer: draw everything into a memory DC, then blit only the
+    // invalidated region. Eliminates flicker on each decode / ROI update.
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP buf = CreateCompatibleBitmap(hdc, W, H);
+    HGDIOBJ oldBmp = SelectObject(mem, buf);
+    FillRect(mem, &rc, GetSysColorBrush(COLOR_BTNFACE));
+
     // preview area: left column below controls
     RECT pv{ 10, 110, 410, rc.bottom - 10 };
     g_pvArea = pv;
-    FrameRect(hdc, &pv, (HBRUSH)GetStockObject(GRAY_BRUSH));
+    FrameRect(mem, &pv, (HBRUSH)GetStockObject(GRAY_BRUSH));
+
     if (!g_curBgra.empty()) {
-        Gdiplus::Graphics gfx(hdc);
+        Gdiplus::Graphics gfx(mem);
         gfx.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
         Gdiplus::Bitmap bmp(g_curW, g_curH, g_curW * 4, PixelFormat32bppARGB, g_curBgra.data());
         int aw = pv.right - pv.left - 2, ah = pv.bottom - pv.top - 2;
@@ -593,20 +624,27 @@ void PaintPreview(HWND hwnd) {
             int rr = dx + (int)(g_roiImg.right  * s);
             int rb = dy + (int)(g_roiImg.bottom * s);
             HPEN pen = CreatePen(PS_SOLID, 2, RGB(0, 170, 0));
-            HGDIOBJ oldP = SelectObject(hdc, pen);
-            HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            Rectangle(hdc, rx, ry, rr, rb);
-            SelectObject(hdc, oldP); SelectObject(hdc, oldB); DeleteObject(pen);
+            HGDIOBJ oldP = SelectObject(mem, pen);
+            HGDIOBJ oldB = SelectObject(mem, GetStockObject(NULL_BRUSH));
+            Rectangle(mem, rx, ry, rr, rb);
+            SelectObject(mem, oldP); SelectObject(mem, oldB); DeleteObject(pen);
         }
     }
     // draw live drag rectangle (client coords)
     if (g_dragging) {
         HPEN pen = CreatePen(PS_DOT, 1, RGB(220, 0, 0));
-        HGDIOBJ oldP = SelectObject(hdc, pen);
-        HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        Rectangle(hdc, g_dragStart.x, g_dragStart.y, g_dragCur.x, g_dragCur.y);
-        SelectObject(hdc, oldP); SelectObject(hdc, oldB); DeleteObject(pen);
+        HGDIOBJ oldP = SelectObject(mem, pen);
+        HGDIOBJ oldB = SelectObject(mem, GetStockObject(NULL_BRUSH));
+        Rectangle(mem, g_dragStart.x, g_dragStart.y, g_dragCur.x, g_dragCur.y);
+        SelectObject(mem, oldP); SelectObject(mem, oldB); DeleteObject(pen);
     }
+
+    // blit only the region that was invalidated
+    BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top,
+           ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top,
+           mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+
+    SelectObject(mem, oldBmp); DeleteObject(buf); DeleteDC(mem);
     EndPaint(hwnd, &ps);
 }
 
@@ -628,6 +666,8 @@ bool PointInPreviewImage(POINT p) {
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;   // PaintPreview fully repaints (double-buffered) -> no erase flicker
     case WM_CREATE: {
         HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
         auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int x, int y, int w, int h, int id) {
@@ -654,6 +694,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_hPreset, CB_ADDSTRING, 0, (LPARAM)L"Robust");
         SendMessageW(g_hPreset, CB_ADDSTRING, 0, (LPARAM)L"Bulk");
         SendMessageW(g_hPreset, CB_SETCURSEL, 1, 0); // default Robust
+
+        mk(L"STATIC", L"Timeout ms:", SS_RIGHT, 636, 16, 74, 18, 0);
+        g_hTimeout = mk(L"EDIT", L"0", ES_NUMBER | ES_AUTOHSCROLL | WS_BORDER, 714, 12, 76, 24, IDC_TIMEOUT);
 
         g_hPath = mk(L"EDIT", L"", ES_AUTOHSCROLL | ES_READONLY | WS_BORDER, 10, 48, 600, 24, IDC_PATH);
 
@@ -710,7 +753,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_roiImg = r; g_roiValid = true;
             }
             UpdateRoiStatus();
-            InvalidateRect(hwnd, nullptr, TRUE);
+    InvalidatePreview(hwnd);
             if (g_roiValid) DoDecodeCurrent();
         }
         return 0;
@@ -721,7 +764,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_INSPECT:    DoInspect(hwnd); break;
         case IDC_CLEARROI:
             g_roiValid = false; UpdateRoiStatus();
-            InvalidateRect(hwnd, nullptr, TRUE);
+    InvalidatePreview(hwnd);
             if (!g_curBgra.empty()) DoDecodeCurrent();
             break;
         case IDC_TYPE:
@@ -760,7 +803,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"VisionBarcode GUI (reference)",
-                                WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                                // CLIPCHILDREN/SIBLINGS keep the back-buffer blit from
+                                // painting over the child controls -> no flicker.
+                                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                CW_USEDEFAULT, CW_USEDEFAULT,
                                 820, 560, nullptr, nullptr, hInst, nullptr);
     ShowWindow(hwnd, nShow);
     UpdateWindow(hwnd);
