@@ -319,10 +319,19 @@ DecodeOutput DecodeCurrentWithRoi(int ti, int pi, std::string& roiLine) {
     std::vector<uint8_t> cropped;
     roiLine = "ROI: full image\r\n";
     if (g_roiValid) {
-        if (CropBgra(g_curBgra, g_curW, g_curH, g_roiImg, cropped, useW, useH)) {
+        // Expand the ROI by a margin of surrounding pixels so the symbol keeps
+        // its QUIET ZONE. A tight crop cuts the clear border the finder pattern
+        // needs -> the detector can't localize -> it escalates the whole ladder
+        // (~200 ms). With a margin it decodes natively in ~10 ms.
+        const int rw = g_roiImg.right - g_roiImg.left, rh = g_roiImg.bottom - g_roiImg.top;
+        const int mx = std::max(60, rw / 3), my = std::max(60, rh / 3);
+        RECT roiPad{ g_roiImg.left - mx, g_roiImg.top - my,
+                     g_roiImg.right + mx, g_roiImg.bottom + my };
+        if (CropBgra(g_curBgra, g_curW, g_curH, roiPad, cropped, useW, useH)) {
             buf = &cropped;
             roiLine = "ROI: " + std::to_string(g_roiImg.left) + "," + std::to_string(g_roiImg.top) +
-                      "  " + std::to_string(useW) + "x" + std::to_string(useH) + " px (cropped)\r\n";
+                      "  " + std::to_string(rw) + "x" + std::to_string(rh) +
+                      " px (+quiet-zone margin)\r\n";
         } else {
             roiLine = "ROI: invalid (too small / off image) — decoded full image\r\n";
         }
