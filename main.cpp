@@ -464,6 +464,15 @@ std::wstring DirOf(const std::wstring& path) {
     return (p == std::wstring::npos) ? L"." : path.substr(0, p);
 }
 
+// Local timestamp "YYYYMMDD_HHMMSS" for unique, non-overwriting report filenames.
+std::wstring TimeStamp() {
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t b[32];
+    swprintf(b, 32, L"%04d%02d%02d_%02d%02d%02d",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return b;
+}
+
 void FinishInspect(HWND hwnd, bool stopped) {
     KillTimer(hwnd, INSPECT_TIMER);
     g_running = false;
@@ -498,7 +507,8 @@ void FinishInspect(HWND hwnd, bool stopped) {
 
     std::string full = summary + g_rows;
     if (!g_files.empty()) {
-        std::wstring outPath = DirOf(g_files[0]) + L"\\vision_inspect_results.txt";
+        // Timestamped filename so each run is saved separately (never overwritten).
+        std::wstring outPath = DirOf(g_files[0]) + L"\\vision_inspect_results_" + TimeStamp() + L".txt";
         HANDLE fh = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (fh != INVALID_HANDLE_VALUE) {
             DWORD wr = 0; WriteFile(fh, full.data(), (DWORD)full.size(), &wr, nullptr); CloseHandle(fh);
