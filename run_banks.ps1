@@ -20,6 +20,7 @@ param(
     [string]   $Type    = "any",                # any | datamatrix | qr | 1d
     [int]      $Timeout = 0,                     # ms; 0 = no limit
     [string]   $Match   = "",                    # grade only the DM whose text contains this (optional)
+    [bool]     $Grade   = $true,                 # write ISO 15415 grade + parameters per image (default on; -Grade:$false to skip)
     [string]   $OutDir  = "",                    # where to write result files (default: inside each bank folder)
     [switch]   $Parallel,                        # run each folder in its own PowerShell process
     [string]   $Cli     = "E:\Projects\VisionBarcodeLib\build_cpp20\Release\vb_cli.exe"
@@ -36,7 +37,7 @@ if ($folders.Count -eq 0) { Write-Error "No valid folders. Use -Banks or -Parent
 
 # One scriptblock that processes a single folder -> timestamped result file
 $work = {
-    param($folder, $type, $timeout, $match, $outDir, $cli)
+    param($folder, $type, $timeout, $match, $grade, $outDir, $cli)
     $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
     $name  = Split-Path $folder -Leaf
     $dest  = if ($outDir -ne "") { $outDir } else { $folder }
@@ -46,9 +47,10 @@ $work = {
     $args = @("`"$folder`"", "--type", $type)
     if ($timeout -gt 0) { $args += @("--timeout", $timeout) }
     if ($match -ne "")  { $args += @("--match", $match) }
+    if ($grade)         { $args += "--grade" }   # per-image ISO 15415 grade + parameters
 
     "Bank   : $folder"                         | Out-File -Encoding utf8 $out
-    "Type   : $type   Timeout: $timeout   Match: $match" | Out-File -Encoding utf8 -Append $out
+    "Type   : $type   Timeout: $timeout   Match: $match   Grade: $grade" | Out-File -Encoding utf8 -Append $out
     "Run    : $stamp"                          | Out-File -Encoding utf8 -Append $out
     "----------------------------------------" | Out-File -Encoding utf8 -Append $out
     & $cli @args 2>&1 | Out-File -Encoding utf8 -Append $out
@@ -58,11 +60,11 @@ $work = {
 if ($Parallel) {
     Write-Host "Launching $($folders.Count) folders in parallel..."
     $jobs = foreach ($f in $folders) {
-        Start-Job -ScriptBlock $work -ArgumentList $f, $Type, $Timeout, $Match, $OutDir, $Cli
+        Start-Job -ScriptBlock $work -ArgumentList $f, $Type, $Timeout, $Match, $Grade, $OutDir, $Cli
     }
     $jobs | Wait-Job | Receive-Job
     $jobs | Remove-Job
 } else {
-    foreach ($f in $folders) { & $work $f $Type $Timeout $Match $OutDir $Cli }
+    foreach ($f in $folders) { & $work $f $Type $Timeout $Match $Grade $OutDir $Cli }
 }
 Write-Host "All done."
