@@ -20,7 +20,7 @@ param(
     [string]   $Type    = "any",                # any | datamatrix | qr | 1d
     [int]      $Timeout = 0,                     # ms; 0 = no limit
     [string]   $Match   = "",                    # grade only the DM whose text contains this (optional)
-    [bool]     $Grade   = $true,                 # write ISO 15415 grade + parameters per image (default on; -Grade:$false to skip)
+    [switch]   $NoGrade,                         # skip ISO 15415 grading (grading is ON by default)
     [string]   $OutDir  = "",                    # where to write result files (default: inside each bank folder)
     [switch]   $Parallel,                        # run each folder in its own PowerShell process
     [string]   $Cli     = "E:\Projects\VisionBarcodeLib\build_cpp20\Release\vb_cli.exe"
@@ -56,6 +56,8 @@ $work = {
     & $cli @args 2>&1 | Out-File -Encoding utf8 -Append $out
     Write-Host "[done] $name -> $out"
 }
+
+$Grade = -not $NoGrade   # grading on by default; -NoGrade disables it
 
 if ($Parallel) {
     Write-Host "Launching $($folders.Count) folders in parallel..."
