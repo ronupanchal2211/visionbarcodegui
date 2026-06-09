@@ -237,8 +237,26 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
                     std::to_string(b.mirrored) + "\r\n";
 
         if (std::string(b.format) == "DataMatrix") {
+            // Grade ONLY this symbol's region. Grading the full frame re-locates
+            // the most-prominent DM across all pixels on every call — seconds each
+            // on a 20 MP frame, x N symbols = the GUI hangs ~1 min. Cropping to the
+            // symbol's bbox (+ quiet-zone margin) makes each grade fast AND grades
+            // the correct per-symbol code (the full-frame call graded the same
+            // dominant symbol every time).
+            float minx=b.corners[0],miny=b.corners[1],maxx=b.corners[0],maxy=b.corners[1];
+            for (int k = 1; k < 4; ++k) {
+                minx = std::min(minx, (float)b.corners[k*2]);   maxx = std::max(maxx, (float)b.corners[k*2]);
+                miny = std::min(miny, (float)b.corners[k*2+1]); maxy = std::max(maxy, (float)b.corners[k*2+1]);
+            }
+            const int sym = (int)std::max(maxx-minx, maxy-miny);
+            const int mg  = std::max(40, sym/3);
+            RECT gb{ (LONG)minx-mg, (LONG)miny-mg, (LONG)maxx+mg, (LONG)maxy+mg };
+            std::vector<uint8_t> gcrop; int gcw=0, gch=0;
             vb_grade g{};
-            if (g_api.gradeEx(bgra.data(), w, h, stride, VB_PIX_BGRA8, &g) == 1 && g.valid) {
+            int gr = CropBgra(bgra, w, h, gb, gcrop, gcw, gch)
+                       ? g_api.gradeEx(gcrop.data(), gcw, gch, gcw*4, VB_PIX_BGRA8, &g)
+                       : g_api.gradeEx(bgra.data(), w, h, stride, VB_PIX_BGRA8, &g);
+            if (gr == 1 && g.valid) {
                 if (i == 0) r.gradeOverall = g.overall;
                 r.report += "    Grade: " + GradeLetter(g.overall) + " (" +
                             std::to_string(g.overall) + "/4)  " +
