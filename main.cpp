@@ -298,6 +298,29 @@ inline void InvalidatePreview(HWND hwnd) { RECT r = PreviewRect(hwnd); Invalidat
 std::vector<uint8_t> g_curBgra; int g_curW = 0, g_curH = 0;
 std::wstring g_curPath;
 
+// Downscaled preview cache. Drawing the full 20 MP bitmap with HighQualityBicubic
+// on every WM_PAINT costs ~1-2 s; a decode triggers two repaints, adding several
+// seconds. We downscale ONCE per image load into a small buffer and blit that.
+std::vector<uint8_t> g_pvBgra; int g_pvCW = 0, g_pvCH = 0;
+void BuildPreviewCache() {
+    g_pvBgra.clear(); g_pvCW = g_pvCH = 0;
+    if (g_curBgra.empty()) return;
+    const int MAXD = 1200;                 // cache no larger than this on either side
+    int s = 1;
+    while (g_curW / s > MAXD || g_curH / s > MAXD) ++s;   // integer downsample factor
+    const int cw = std::max(1, g_curW / s), ch = std::max(1, g_curH / s);
+    g_pvBgra.resize((size_t)cw * ch * 4);
+    for (int y = 0; y < ch; ++y) {
+        const uint8_t* srow = g_curBgra.data() + (size_t)(y * s) * g_curW * 4;
+        uint8_t* d = g_pvBgra.data() + (size_t)y * cw * 4;
+        for (int x = 0; x < cw; ++x) {
+            const uint8_t* sp = srow + (size_t)(x * s) * 4;
+            d[x*4] = sp[0]; d[x*4+1] = sp[1]; d[x*4+2] = sp[2]; d[x*4+3] = sp[3];
+        }
+    }
+    g_pvCW = cw; g_pvCH = ch;
+}
+
 // Folder inspection queue: images loaded from a folder, stepped one-by-one.
 std::vector<std::wstring> g_files;
 int g_idx = -1;   // index of the currently displayed image (-1 = none)
@@ -429,6 +452,7 @@ void DoOpenImage(HWND hwnd) {
         return;
     }
     g_curPath = file;
+    BuildPreviewCache();
     g_files.clear();          // leave folder-stepping mode
     g_idx = -1;
     UpdateInspectButton();
@@ -478,6 +502,7 @@ bool ShowFolderImage(HWND hwnd) {
         return false;
     }
     g_curPath = g_files[g_idx];
+    BuildPreviewCache();
     wchar_t title[MAX_PATH + 32];
     swprintf(title, MAX_PATH + 32, L"[%d/%d] %s", g_idx + 1, (int)g_files.size(), g_curPath.c_str());
     SetWindowTextW(g_hPath, title);
@@ -678,9 +703,11 @@ void PaintPreview(HWND hwnd) {
     FrameRect(mem, &pv, (HBRUSH)GetStockObject(GRAY_BRUSH));
 
     if (!g_curBgra.empty()) {
+        if (g_pvBgra.empty()) BuildPreviewCache();      // safety: ensure cache exists
         Gdiplus::Graphics gfx(mem);
-        gfx.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        Gdiplus::Bitmap bmp(g_curW, g_curH, g_curW * 4, PixelFormat32bppARGB, g_curBgra.data());
+        gfx.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+        // Source from the small cached preview, not the full 20 MP frame.
+        Gdiplus::Bitmap bmp(g_pvCW, g_pvCH, g_pvCW * 4, PixelFormat32bppARGB, g_pvBgra.data());
         int aw = pv.right - pv.left - 2, ah = pv.bottom - pv.top - 2;
         double sx = (double)aw / g_curW, sy = (double)ah / g_curH;
         double s = std::min(sx, sy); if (s > 1.0) s = 1.0;
