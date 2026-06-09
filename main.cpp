@@ -236,7 +236,8 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
                     std::to_string(b.orientationDeg) + "deg  mirrored=" +
                     std::to_string(b.mirrored) + "\r\n";
 
-        if (std::string(b.format) == "DataMatrix") {
+        // Grading is skipped in Bulk mode (decode-only: many codes, fast).
+        if (!bulk && std::string(b.format) == "DataMatrix") {
             // Grade ONLY this symbol's region. Grading the full frame re-locates
             // the most-prominent DM across all pixels on every call — seconds each
             // on a 20 MP frame, x N symbols = the GUI hangs ~1 min. Cropping to the
