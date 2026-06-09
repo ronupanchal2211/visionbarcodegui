@@ -49,12 +49,40 @@ $work = {
     if ($match -ne "")  { $args += @("--match", $match) }
     if ($grade)         { $args += "--grade" }   # per-image ISO 15415 grade + parameters
 
-    "Bank   : $folder"                         | Out-File -Encoding utf8 $out
-    "Type   : $type   Timeout: $timeout   Match: $match   Grade: $grade" | Out-File -Encoding utf8 -Append $out
-    "Run    : $stamp"                          | Out-File -Encoding utf8 -Append $out
-    "----------------------------------------" | Out-File -Encoding utf8 -Append $out
-    & $cli @args 2>&1 | Out-File -Encoding utf8 -Append $out
-    Write-Host "[done] $name -> $out"
+    # capture vb_cli output so we can both write it and summarise it
+    $output = & $cli @args 2>&1
+
+    # ---- tally a summary from the output ----
+    $ok = @($output | Select-String -Pattern '^\[OK\]').Count
+    $fl = @($output | Select-String -Pattern '^\[FAIL\]').Count
+    $lf = @($output | Select-String -Pattern '^\[LOAD-FAIL\]').Count
+    $total = $ok + $fl + $lf
+    $gA = @($output | Select-String -Pattern 'ISO 15415 GRADE A').Count
+    $gB = @($output | Select-String -Pattern 'ISO 15415 GRADE B').Count
+    $gC = @($output | Select-String -Pattern 'ISO 15415 GRADE C').Count
+    $gD = @($output | Select-String -Pattern 'ISO 15415 GRADE D').Count
+    $gF = @($output | Select-String -Pattern 'ISO 15415 GRADE F').Count
+    $graded = $gA + $gB + $gC + $gD + $gF
+
+    $summary = @()
+    $summary += "Bank   : $folder"
+    $summary += "Type   : $type   Timeout: $timeout   Match: $match   Grade: $grade"
+    $summary += "Run    : $stamp"
+    $summary += "========================= SUMMARY ========================="
+    $summary += ("Total images      : {0}" -f $total)
+    $summary += ("Accepted (decoded): {0}" -f $ok)
+    $summary += ("Rejected (no read): {0}   (fail={1}, load-fail={2})" -f ($fl + $lf), $fl, $lf)
+    if ($grade) {
+        $summary += ("Grade distribution: A={0}  B={1}  C={2}  D={3}  F={4}   (graded {5})" -f $gA,$gB,$gC,$gD,$gF,$graded)
+    }
+    $summary += "=========================================================="
+    $summary += "--------------------- PER-IMAGE RESULTS ------------------"
+
+    # write summary first, then the full per-image detail
+    $summary | Out-File -Encoding utf8 $out
+    $output  | Out-File -Encoding utf8 -Append $out
+
+    Write-Host ("[done] {0}: {1}/{2} decoded; A={3} B={4} C={5} D={6} F={7} -> {8}" -f $name,$ok,$total,$gA,$gB,$gC,$gD,$gF,$out)
 }
 
 $Grade = -not $NoGrade   # grading on by default; -NoGrade disables it
