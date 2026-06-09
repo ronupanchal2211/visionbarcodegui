@@ -136,6 +136,16 @@ vb_symbol_type ResolveType(int comboIndex) {
     }
 }
 
+// One decoded symbol's outline (4 corners) + short label, for the preview
+// overlay. Coordinates are in DECODE-BUFFER space; the caller offsets them to
+// full-image space when an ROI crop was used.
+struct SymBox {
+    float x[4] = {0,0,0,0};
+    float y[4] = {0,0,0,0};
+    std::string label;        // e.g. "1", "2" (draw order matches the report)
+    bool isDataMatrix = false;
+};
+
 struct DecodeOutput {
     bool ok = false;
     std::string report;       // multi-line, UTF-8
@@ -144,6 +154,7 @@ struct DecodeOutput {
     std::string firstText;    // text of the first symbol
     std::string firstFormat;  // format of the first symbol
     int gradeOverall = -1;    // 0..4 for DataMatrix, -1 = n/a
+    std::vector<SymBox> boxes; // per-symbol outlines (buffer space)
 };
 
 // Crop a packed BGRA buffer to an image-space rectangle (clamped). Returns false
@@ -212,6 +223,12 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
     r.firstFormat = res[0].format;
     for (int i = 0; i < n; ++i) {
         const vb_barcode& b = res[i];
+        SymBox box;
+        for (int k = 0; k < 4; ++k) { box.x[k] = b.corners[k*2]; box.y[k] = b.corners[k*2+1]; }
+        box.label = std::to_string(i + 1);
+        box.isDataMatrix = (std::string(b.format) == "DataMatrix");
+        r.boxes.push_back(box);
+
         r.report += "[" + std::to_string(i + 1) + "] " + b.format + "\r\n";
         r.report += "    Text: " + std::string(b.text) + "\r\n";
         r.report += "    Center: (" + std::to_string((int)b.centerX) + ", " +
@@ -245,6 +262,7 @@ enum {
 
 HWND g_hType = nullptr, g_hPreset = nullptr, g_hResults = nullptr, g_hPath = nullptr;
 HWND g_hRoiStatus = nullptr, g_hInspect = nullptr, g_hTimeout = nullptr;
+HWND g_hMain = nullptr;   // top-level window (for preview invalidation after decode)
 
 // Read the "Timeout (ms)" box (0/blank/invalid => no limit) into g_decodeTimeoutMs.
 inline void RefreshTimeout() {
@@ -293,6 +311,10 @@ RECT   g_pvArea{ 0, 0, 0, 0 };       // preview frame in client coords
 bool   g_dragging = false;
 POINT  g_dragStart{ 0, 0 }, g_dragCur{ 0, 0 };
 
+// Decoded-symbol outlines in FULL-IMAGE space, drawn over the preview so each
+// decoded DataMatrix is boxed and numbered (bulk DataMatrix view).
+std::vector<SymBox> g_overlays;
+
 void UpdateRoiStatus() {
     wchar_t buf[160];
     if (g_roiValid)
@@ -316,6 +338,7 @@ std::string FormatMs(double ms) {
 DecodeOutput DecodeCurrentWithRoi(int ti, int pi, std::string& roiLine) {
     const std::vector<uint8_t>* buf = &g_curBgra;
     int useW = g_curW, useH = g_curH;
+    int cropOx = 0, cropOy = 0;        // crop origin in full-image space
     std::vector<uint8_t> cropped;
     roiLine = "ROI: full image\r\n";
     if (g_roiValid) {
@@ -329,6 +352,8 @@ DecodeOutput DecodeCurrentWithRoi(int ti, int pi, std::string& roiLine) {
                      g_roiImg.right + mx, g_roiImg.bottom + my };
         if (CropBgra(g_curBgra, g_curW, g_curH, roiPad, cropped, useW, useH)) {
             buf = &cropped;
+            cropOx = std::max(0, (int)roiPad.left);   // matches CropBgra's clamp origin
+            cropOy = std::max(0, (int)roiPad.top);
             roiLine = "ROI: " + std::to_string(g_roiImg.left) + "," + std::to_string(g_roiImg.top) +
                       "  " + std::to_string(rw) + "x" + std::to_string(rh) +
                       " px (+quiet-zone margin)\r\n";
@@ -336,7 +361,15 @@ DecodeOutput DecodeCurrentWithRoi(int ti, int pi, std::string& roiLine) {
             roiLine = "ROI: invalid (too small / off image) — decoded full image\r\n";
         }
     }
-    return DecodeBuffer(*buf, useW, useH, ti, pi);  // cropped outlives the decode call
+    DecodeOutput o = DecodeBuffer(*buf, useW, useH, ti, pi);  // cropped outlives the decode call
+
+    // Publish symbol outlines in full-image space for the preview overlay.
+    g_overlays.clear();
+    for (SymBox b : o.boxes) {
+        for (int k = 0; k < 4; ++k) { b.x[k] += cropOx; b.y[k] += cropOy; }
+        g_overlays.push_back(b);
+    }
+    return o;
 }
 
 void DoDecodeCurrent(const std::string& prefix = "") {
@@ -355,6 +388,7 @@ void DoDecodeCurrent(const std::string& prefix = "") {
     header += std::string("Result: ") + (o.ok ? "DECODED " + std::to_string(o.symbolCount) : "NO READ") + "\r\n";
     header += "------------------------------------------------------------\r\n";
     SetResults(header + o.report);
+    if (g_hMain) InvalidatePreview(g_hMain);   // redraw decoded-symbol overlays
 }
 
 void DoOpenImage(HWND hwnd) {
@@ -372,6 +406,7 @@ void DoOpenImage(HWND hwnd) {
     if (!LoadImageBgra(file, g_curBgra, g_curW, g_curH)) {
         SetResults("Failed to load image (unsupported or corrupt file).");
         g_curBgra.clear();
+        g_overlays.clear();
         return;
     }
     g_curPath = file;
@@ -419,6 +454,7 @@ bool ShowFolderImage(HWND hwnd) {
     if (g_idx < 0 || g_idx >= (int)g_files.size()) return false;
     if (!LoadImageBgra(g_files[g_idx], g_curBgra, g_curW, g_curH)) {
         g_curBgra.clear();
+        g_overlays.clear();
         SetResults("Failed to load image: " + Narrow(g_files[g_idx]));
         return false;
     }
@@ -648,6 +684,29 @@ void PaintPreview(HWND hwnd) {
             Rectangle(mem, rx, ry, rr, rb);
             SelectObject(mem, oldP); SelectObject(mem, oldB); DeleteObject(pen);
         }
+
+        // draw decoded-symbol outlines + numbers (bulk DataMatrix overlay)
+        if (!g_overlays.empty()) {
+            HPEN pen = CreatePen(PS_SOLID, 2, RGB(255, 40, 40));
+            HGDIOBJ oldP = SelectObject(mem, pen);
+            HGDIOBJ oldB = SelectObject(mem, GetStockObject(NULL_BRUSH));
+            int oldBk = SetBkMode(mem, TRANSPARENT);
+            COLORREF oldTx = SetTextColor(mem, RGB(255, 255, 0));
+            for (const SymBox& b : g_overlays) {
+                POINT pts[4];
+                for (int k = 0; k < 4; ++k) {
+                    pts[k].x = dx + (int)(b.x[k] * s);
+                    pts[k].y = dy + (int)(b.y[k] * s);
+                }
+                Polygon(mem, pts, 4);
+                if (!b.label.empty()) {
+                    std::wstring w = Widen(b.label);
+                    TextOutW(mem, pts[0].x + 2, pts[0].y - 16, w.c_str(), (int)w.size());
+                }
+            }
+            SetTextColor(mem, oldTx); SetBkMode(mem, oldBk);
+            SelectObject(mem, oldP); SelectObject(mem, oldB); DeleteObject(pen);
+        }
     }
     // draw live drag rectangle (client coords)
     if (g_dragging) {
@@ -827,6 +886,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
                                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
                                 CW_USEDEFAULT, CW_USEDEFAULT,
                                 820, 560, nullptr, nullptr, hInst, nullptr);
+    g_hMain = hwnd;
     ShowWindow(hwnd, nShow);
     UpdateWindow(hwnd);
 
