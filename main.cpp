@@ -926,7 +926,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     wc.lpszClassName = L"VisionBarcodeGuiWnd";
     RegisterClassW(&wc);
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"VisionBarcode GUI (reference)",
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"VisionBarcode GUI  v1.3.0  build 2026-06-09  [bulk-tiling]",
                                 // CLIPCHILDREN/SIBLINGS keep the back-buffer blit from
                                 // painting over the child controls -> no flicker.
                                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
