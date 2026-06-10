@@ -4,8 +4,8 @@ project(VisionBarcodeGui VERSION 1.0.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Point these at the VisionBarcode dist package (defaults to the 1.2.0 package).
-set(VB_DIST "E:/Projects/VisionBarcodeLib/dist/VisionBarcode-1.2.0-x64"
+# Point these at the VisionBarcode dist package (current 1.3.0 x64 package).
+set(VB_DIST "E:/Projects/VisionBarcodeLib/dist/VisionBarcode-1.3.0-x64"
     CACHE PATH "Path to the VisionBarcode dist folder (with bin/lib/include)")
 
 add_executable(VisionBarcodeGui WIN32
