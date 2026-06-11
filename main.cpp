@@ -31,8 +31,10 @@
 
 #include <cstdio>
 #define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_STDIO          // we feed bytes from memory (handles wide paths)
 #include "stb_image.h"
+
+// which loader the last LoadImageBgra used — surfaced in the report for diagnosis
+static const char* g_lastLoader = "?";
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
@@ -136,6 +138,7 @@ bool LoadImageBgra(const std::wstring& path, std::vector<uint8_t>& out, int& w, 
                         out[i*4+0] = v; out[i*4+1] = v; out[i*4+2] = v; out[i*4+3] = 255;
                     }
                     stbi_image_free(g);
+                    g_lastLoader = "stb";
                     return true;
                 }
                 if (g) stbi_image_free(g);
@@ -161,6 +164,7 @@ bool LoadImageBgra(const std::wstring& path, std::vector<uint8_t>& out, int& w, 
         memcpy(out.data() + (size_t)y * w * 4, src, (size_t)w * 4);
     }
     bmp.UnlockBits(&bd);
+    g_lastLoader = "gdi";
     return true;
 }
 
@@ -253,15 +257,16 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
     opt.minSymbolPx     = 30;
     opt.timeoutMs       = g_decodeTimeoutMs;   // 0 = no limit
 
-    // TIMEOUT WORKAROUND: the DLL's soft time budget bounds the multi-type
-    // escalation ladder (VB_ANY path). For single-type searches it uses a
-    // narrower path that does not check the budget the same way, so timeout
-    // is effectively ignored. When a timeout IS set and a specific type is
-    // requested, we decode as VB_ANY (timeout-aware) and filter results to
-    // the requested type ourselves. Without a timeout there is no issue, so
-    // we leave single-type decodes unchanged in that case.
-    const bool timeoutWorkaround = (g_decodeTimeoutMs > 0 && requestedType != VB_ANY);
-    opt.type = (int32_t)(timeoutWorkaround ? VB_ANY : requestedType);
+    // NOTE (2026-06-11): the old "timeout workaround" decoded single-type requests
+    // as VB_ANY whenever a timeout was set, then filtered. That is now REMOVED: the
+    // DLL honours opt.timeoutMs for single-type searches too (BarcodeReader sets the
+    // decode deadline regardless of type), and — critically — the VB_ANY path BYPASSES
+    // the type-specific fast path + region recovery (e.g. the QR-only region recovery
+    // that decodes borderline F-grade QR). Forcing VB_ANY made the GUI run the slow
+    // multi-type ladder to the timeout and reject QR that `vb_cli --type qr` decodes
+    // in ~20 ms. Decoding with the actual requested type makes the GUI match the CLI.
+    const bool timeoutWorkaround = false;
+    opt.type = (int32_t)requestedType;
     // NOTE: do NOT raise maxSymbols in workaround mode. Keeping maxSymbols=1 makes
     // the DLL stop as soon as it finds the first barcode (any type). We then filter
     // to the requested type. Raising it to e.g. 4 would make the DLL keep scanning
@@ -703,6 +708,8 @@ void FinishInspect(HWND hwnd, bool stopped) {
     summary += "Type        : " +
         std::string(g_runTi == 1 ? "Data Matrix" : g_runTi == 2 ? "QR Code" : g_runTi == 3 ? "1D" : "Any") + "\r\n";
     if (stopped) summary += "(stopped early by user)\r\n";
+    { const char* v = vb_version(); summary += std::string("DLL         : ") + (v ? v : "?") +
+        "   Loader: " + g_lastLoader + "\r\n"; }
     summary += "----------------------------------------------------------------\r\n";
     summary += "Total images: " + std::to_string(total) + "\r\n";
     summary += "Inspected   : " + std::to_string(processed) + "\r\n";
