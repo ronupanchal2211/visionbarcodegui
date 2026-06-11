@@ -29,6 +29,11 @@
 
 #include "VisionBarcodeC.h"
 
+#include <cstdio>
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO          // we feed bytes from memory (handles wide paths)
+#include "stb_image.h"
+
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "gdiplus.lib")
@@ -103,9 +108,41 @@ std::wstring Widen(const std::string& s) {
     return w;
 }
 
-// Loads an image file into a tightly-packed top-down BGRA buffer (handles any
-// GDI+ stride sign). Returns false on failure.
+// Loads an image into a tightly-packed top-down BGRA buffer.
+//
+// PRIMARY path: stb_image, 1-channel grayscale — the SAME loader the CLI / library
+// examples use (vb_cli: stbi_load(..., 1)). This guarantees the GUI feeds the
+// decoder byte-for-byte the same pixels as the command line. (GDI+ applies its own
+// color management / palette handling, which produced slightly different grayscale
+// on some 8-bit BMPs and made the GUI reject codes the command decoded.)
+// We build BGRA with R=G=B=gray so the rest of the GUI pipeline is unchanged;
+// vb_decode_ex's BGRA->luma then reproduces exactly that gray.
+// FALLBACK: GDI+ for anything stb can't read (e.g. some TIFF variants).
 bool LoadImageBgra(const std::wstring& path, std::vector<uint8_t>& out, int& w, int& h) {
+    // read the whole file (wide path) then decode from memory
+    if (FILE* fp = _wfopen(path.c_str(), L"rb")) {
+        fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
+        if (sz > 0) {
+            std::vector<uint8_t> raw((size_t)sz);
+            size_t rd = fread(raw.data(), 1, (size_t)sz, fp);
+            fclose(fp);
+            if (rd == (size_t)sz) {
+                int ch = 0;
+                uint8_t* g = stbi_load_from_memory(raw.data(), (int)sz, &w, &h, &ch, 1);
+                if (g && w > 0 && h > 0) {
+                    out.resize((size_t)w * h * 4);
+                    for (size_t i = 0, n = (size_t)w * h; i < n; ++i) {
+                        uint8_t v = g[i];
+                        out[i*4+0] = v; out[i*4+1] = v; out[i*4+2] = v; out[i*4+3] = 255;
+                    }
+                    stbi_image_free(g);
+                    return true;
+                }
+                if (g) stbi_image_free(g);
+            }
+        } else fclose(fp);
+    }
+    // ---- fallback: GDI+ ----
     Gdiplus::Bitmap bmp(path.c_str());
     if (bmp.GetLastStatus() != Gdiplus::Ok) return false;
     w = (int)bmp.GetWidth();
@@ -136,6 +173,18 @@ vb_symbol_type ResolveType(int comboIndex) {
     }
 }
 
+// Returns true if a decoded barcode's format string belongs to the requested symbol type.
+// Used to filter VB_ANY results when the timeout workaround is active.
+bool FormatMatchesType(const char* fmt, vb_symbol_type t) {
+    if (t == VB_ANY) return true;
+    std::string f(fmt);
+    if (t == VB_DATAMATRIX) return f == "DataMatrix";
+    if (t == VB_QRCODE)     return f == "QRCode" || f == "MicroQRCode" || f == "RMQRCode";
+    if (t == VB_LINEAR1D)   return f != "DataMatrix" && f != "QRCode" &&
+                                   f != "MicroQRCode" && f != "RMQRCode";
+    return true;
+}
+
 // One decoded symbol's outline (4 corners) + short label, for the preview
 // overlay. Coordinates are in DECODE-BUFFER space; the caller offsets them to
 // full-image space when an ROI crop was used.
@@ -148,13 +197,14 @@ struct SymBox {
 
 struct DecodeOutput {
     bool ok = false;
-    std::string report;       // multi-line, UTF-8
+    std::string report;              // multi-line, UTF-8
     int symbolCount = 0;
-    double timeMs = 0.0;      // decode wall time
-    std::string firstText;    // text of the first symbol
-    std::string firstFormat;  // format of the first symbol
-    int gradeOverall = -1;    // 0..4 for DataMatrix, -1 = n/a
-    std::vector<SymBox> boxes; // per-symbol outlines (buffer space)
+    double timeMs = 0.0;             // decode wall time
+    std::string firstText;           // text of the first symbol
+    std::string firstFormat;         // format of the first symbol
+    int gradeOverall = -1;           // 0..4 for DataMatrix, -1 = n/a
+    std::vector<SymBox> boxes;       // per-symbol outlines (buffer space)
+    bool timeoutWorkaroundActive = false; // true when VB_ANY+filter was used
 };
 
 // Crop a packed BGRA buffer to an image-space rectangle (clamped). Returns false
@@ -187,7 +237,7 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
 
     vb_options opt{};
     g_api.optionsDefault(&opt);
-    opt.type = (int32_t)ResolveType(typeIndex);
+    const vb_symbol_type requestedType = ResolveType(typeIndex);
     const bool fast = (presetIndex == 0);
     const bool bulk = (presetIndex == 2);
     opt.maxSymbols      = bulk ? 16 : 1;
@@ -203,6 +253,20 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
     opt.minSymbolPx     = 30;
     opt.timeoutMs       = g_decodeTimeoutMs;   // 0 = no limit
 
+    // TIMEOUT WORKAROUND: the DLL's soft time budget bounds the multi-type
+    // escalation ladder (VB_ANY path). For single-type searches it uses a
+    // narrower path that does not check the budget the same way, so timeout
+    // is effectively ignored. When a timeout IS set and a specific type is
+    // requested, we decode as VB_ANY (timeout-aware) and filter results to
+    // the requested type ourselves. Without a timeout there is no issue, so
+    // we leave single-type decodes unchanged in that case.
+    const bool timeoutWorkaround = (g_decodeTimeoutMs > 0 && requestedType != VB_ANY);
+    opt.type = (int32_t)(timeoutWorkaround ? VB_ANY : requestedType);
+    // NOTE: do NOT raise maxSymbols in workaround mode. Keeping maxSymbols=1 makes
+    // the DLL stop as soon as it finds the first barcode (any type). We then filter
+    // to the requested type. Raising it to e.g. 4 would make the DLL keep scanning
+    // for more barcodes until the timeout expires — the exact slowness we are fixing.
+
     const int32_t stride = w * 4; // packed BGRA
     std::vector<vb_barcode> res(bulk ? 16 : 1);
 
@@ -215,13 +279,30 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
     r.timeMs = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
 
     if (n < 0)  { r.report = "vb_decode_ex returned -1 (invalid arguments)."; return r; }
-    if (n == 0) { r.report = "No barcode decoded."; return r; }
+
+    // When the workaround fired, compact the result array to only the requested type.
+    int effectiveN = n;
+    if (timeoutWorkaround && n > 0) {
+        int kept = 0;
+        for (int i = 0; i < n; ++i)
+            if (FormatMatchesType(res[i].format, requestedType))
+                res[kept++] = res[i];
+        effectiveN = kept;
+        r.timeoutWorkaroundActive = true;
+    }
+
+    if (effectiveN == 0) {
+        r.report = "No barcode decoded.";
+        if (timeoutWorkaround && n > 0)
+            r.report += " (other symbol types found but filtered out by type selection)";
+        return r;
+    }
 
     r.ok = true;
-    r.symbolCount = n;
+    r.symbolCount = effectiveN;
     r.firstText = res[0].text;
     r.firstFormat = res[0].format;
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < effectiveN; ++i) {
         const vb_barcode& b = res[i];
         SymBox box;
         for (int k = 0; k < 4; ++k) { box.x[k] = b.corners[k*2]; box.y[k] = b.corners[k*2+1]; }
@@ -276,11 +357,13 @@ DecodeOutput DecodeBuffer(const std::vector<uint8_t>& bgra, int w, int h,
 
 enum {
     IDC_OPEN = 1001, IDC_LOADFOLDER, IDC_INSPECT, IDC_TYPE, IDC_PRESET, IDC_RESULTS,
-    IDC_PATH, IDC_PREVIEW, IDC_CLEARROI, IDC_ROISTATUS, IDC_TIMEOUT
+    IDC_PATH, IDC_PREVIEW, IDC_CLEARROI, IDC_ROISTATUS, IDC_TIMEOUT,
+    IDC_PREV = 1012, IDC_NEXT = 1013, IDC_DECODE = 1014
 };
 
 HWND g_hType = nullptr, g_hPreset = nullptr, g_hResults = nullptr, g_hPath = nullptr;
 HWND g_hRoiStatus = nullptr, g_hInspect = nullptr, g_hTimeout = nullptr;
+HWND g_hPrev = nullptr, g_hNext = nullptr, g_hDecode = nullptr;
 HWND g_hMain = nullptr;   // top-level window (for preview invalidation after decode)
 
 // Read the "Timeout (ms)" box (0/blank/invalid => no limit) into g_decodeTimeoutMs.
@@ -339,6 +422,8 @@ const UINT  INSPECT_TIMER = 1;
 const UINT  INSPECT_INTERVAL_MS = 400;   // visible pace per image
 
 void UpdateInspectButton();   // forward declaration
+void UpdateNavButtons();      // forward declaration
+bool ShowFolderImage(HWND);   // forward declaration
 
 // ROI in IMAGE pixel coordinates; applied to single + batch decode when valid.
 RECT g_roiImg{ 0, 0, 0, 0 };
@@ -422,10 +507,25 @@ void DoDecodeCurrent(const std::string& prefix = "") {
 
     std::string roiLine;
     DecodeOutput o = DecodeCurrentWithRoi(ti, pi, roiLine);
+    // Build timeout status line
+    std::string tmoLine;
+    if (g_decodeTimeoutMs > 0) {
+        tmoLine = "Timeout: " + std::to_string(g_decodeTimeoutMs) + " ms";
+        if (o.timeoutWorkaroundActive)
+            tmoLine += "  [workaround: decoded as Any, filtered by type]";
+        if (o.timeMs > (double)g_decodeTimeoutMs + 100.0)
+            tmoLine += "  ⚠ actual time " + FormatMs(o.timeMs) +
+                       " exceeded budget — DLL soft limit may not apply here";
+        tmoLine += "\r\n";
+    } else {
+        tmoLine = "Timeout: none (unlimited)\r\n";
+    }
+
     std::string header = prefix;
     header += "File: " + Narrow(g_curPath) + "\r\n";
     header += "Size: " + std::to_string(g_curW) + " x " + std::to_string(g_curH) + "\r\n";
     header += roiLine;
+    header += tmoLine;
     header += "Time: " + FormatMs(o.timeMs) + "\r\n";
     header += std::string("Result: ") + (o.ok ? "DECODED " + std::to_string(o.symbolCount) : "NO READ") + "\r\n";
     header += "------------------------------------------------------------\r\n";
@@ -456,9 +556,12 @@ void DoOpenImage(HWND hwnd) {
     g_files.clear();          // leave folder-stepping mode
     g_idx = -1;
     UpdateInspectButton();
+    UpdateNavButtons();
     SetWindowTextW(g_hPath, file);
+    g_overlays.clear();
     InvalidatePreview(hwnd);
-    DoDecodeCurrent();
+    SetResults("Image loaded. Click \"Decode\" to decode it, or draw an ROI first.\r\n"
+               "File: " + Narrow(file));
 }
 
 bool ListImagesInFolder(const std::wstring& dir, std::vector<std::wstring>& out) {
@@ -489,7 +592,35 @@ void UpdateInspectButton() {
     else
         swprintf(buf, 64, L"Inspect");
     SetWindowTextW(g_hInspect, buf);
-    EnableWindow(g_hInspect, (g_running || !g_files.empty() || !g_curBgra.empty()) ? TRUE : FALSE);
+    // Inspect is for folder-batch mode only; Decode handles single images.
+    EnableWindow(g_hInspect, (g_running || !g_files.empty()) ? TRUE : FALSE);
+}
+
+void UpdateNavButtons() {
+    if (!g_hPrev || !g_hNext || !g_hDecode) return;
+    const bool hasFolderImgs = !g_files.empty();
+    EnableWindow(g_hPrev,   (!g_running && hasFolderImgs && g_idx > 0)                          ? TRUE : FALSE);
+    EnableWindow(g_hNext,   (!g_running && hasFolderImgs && g_idx + 1 < (int)g_files.size())    ? TRUE : FALSE);
+    EnableWindow(g_hDecode, (!g_running && !g_curBgra.empty())                                   ? TRUE : FALSE);
+}
+
+// Navigate to the previous / next image in the folder and decode it immediately.
+void DoPrev(HWND hwnd) {
+    if (g_files.empty() || g_idx <= 0) return;
+    --g_idx;
+    if (ShowFolderImage(hwnd)) {
+        UpdateNavButtons();
+        DoDecodeCurrent();
+    }
+}
+
+void DoNext(HWND hwnd) {
+    if (g_files.empty() || g_idx + 1 >= (int)g_files.size()) return;
+    ++g_idx;
+    if (ShowFolderImage(hwnd)) {
+        UpdateNavButtons();
+        DoDecodeCurrent();
+    }
 }
 
 // Load image g_files[g_idx] into the preview (no decode yet).
@@ -507,6 +638,7 @@ bool ShowFolderImage(HWND hwnd) {
     swprintf(title, MAX_PATH + 32, L"[%d/%d] %s", g_idx + 1, (int)g_files.size(), g_curPath.c_str());
     SetWindowTextW(g_hPath, title);
     UpdateInspectButton();
+    UpdateNavButtons();
     InvalidatePreview(hwnd);
     return true;
 }
@@ -535,8 +667,11 @@ void DoLoadFolder(HWND hwnd) {
     ShowFolderImage(hwnd);
     SetResults("Loaded " + std::to_string((int)g_files.size()) +
                " images from:\r\n" + Narrow(dir) +
-               "\r\n\r\nClick \"Inspect\" to decode the current image and advance to the next.\r\n"
-               "Draw an ROI on the preview to decode only that crop.");
+               "\r\n\r\nNavigation:\r\n"
+               "  ← Prev / Next →  : step through images (auto-decodes each).\r\n"
+               "  Decode           : decode the current image on demand.\r\n"
+               "  Inspect          : run a timed batch pass over all images.\r\n"
+               "  Draw on preview  : set an ROI (decoded region only).");
 }
 
 std::wstring DirOf(const std::wstring& path) {
@@ -597,6 +732,7 @@ void FinishInspect(HWND hwnd, bool stopped) {
     }
     SetResults(full);
     UpdateInspectButton();
+    UpdateNavButtons();
 }
 
 // Process exactly one image (the current g_runIdx) and advance. Called per timer
@@ -678,8 +814,9 @@ void DoInspect(HWND hwnd) {
     if (g_running) { FinishInspect(hwnd, true); return; }   // acts as Stop
 
     if (g_files.empty()) {
-        if (g_curBgra.empty()) { SetResults("Load a folder (or open an image) first."); return; }
-        DoDecodeCurrent();
+        SetResults("Inspect runs a timed batch pass over a folder.\r\n"
+                   "Use \"Load Folder...\" to load a folder first.\r\n"
+                   "To decode the current single image use the \"Decode\" button.");
         return;
     }
     StartInspect(hwnd);
@@ -800,9 +937,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
             return c;
         };
+        // Row 1: file / folder buttons, inspect, type, preset, timeout
         mk(L"BUTTON", L"Open Image...", BS_PUSHBUTTON, 10, 10, 100, 28, IDC_OPEN);
         mk(L"BUTTON", L"Load Folder...", BS_PUSHBUTTON, 115, 10, 100, 28, IDC_LOADFOLDER);
-        g_hInspect = mk(L"BUTTON", L"Inspect", BS_PUSHBUTTON | BS_DEFPUSHBUTTON, 220, 10, 90, 28, IDC_INSPECT);
+        g_hInspect = mk(L"BUTTON", L"Inspect", BS_PUSHBUTTON, 220, 10, 90, 28, IDC_INSPECT);
 
         mk(L"STATIC", L"Type:", SS_RIGHT, 318, 16, 38, 18, 0);
         g_hType = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 358, 12, 110, 200, IDC_TYPE);
@@ -822,22 +960,31 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         mk(L"STATIC", L"Timeout ms:", SS_RIGHT, 636, 16, 74, 18, 0);
         g_hTimeout = mk(L"EDIT", L"0", ES_NUMBER | ES_AUTOHSCROLL | WS_BORDER, 714, 12, 76, 24, IDC_TIMEOUT);
 
-        g_hPath = mk(L"EDIT", L"", ES_AUTOHSCROLL | ES_READONLY | WS_BORDER, 10, 48, 600, 24, IDC_PATH);
+        // Row 2: path
+        g_hPath = mk(L"EDIT", L"", ES_AUTOHSCROLL | ES_READONLY | WS_BORDER, 10, 48, 780, 24, IDC_PATH);
 
-        mk(L"BUTTON", L"Clear ROI", BS_PUSHBUTTON, 10, 80, 90, 24, IDC_CLEARROI);
-        g_hRoiStatus = mk(L"STATIC", L"", SS_LEFT, 110, 84, 500, 20, IDC_ROISTATUS);
+        // Row 3: navigation (prev/next), decode, clear ROI, ROI status
+        g_hPrev   = mk(L"BUTTON", L"← Prev",  BS_PUSHBUTTON, 10,  80, 60, 24, IDC_PREV);
+        g_hNext   = mk(L"BUTTON", L"Next →",  BS_PUSHBUTTON, 74,  80, 60, 24, IDC_NEXT);
+        g_hDecode = mk(L"BUTTON", L"Decode",        BS_PUSHBUTTON | BS_DEFPUSHBUTTON, 138, 80, 72, 24, IDC_DECODE);
+        mk(L"BUTTON", L"Clear ROI", BS_PUSHBUTTON, 218, 80, 80, 24, IDC_CLEARROI);
+        g_hRoiStatus = mk(L"STATIC", L"", SS_LEFT, 304, 84, 490, 20, IDC_ROISTATUS);
 
         g_hResults = mk(L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_HSCROLL | WS_BORDER,
                         420, 110, 360, 380, IDC_RESULTS);
 
         UpdateRoiStatus();
         UpdateInspectButton();
+        UpdateNavButtons();
         std::string banner = g_api.ok
             ? ("VisionBarcode " + std::string(g_api.version()) +
                " loaded.\r\n\r\n"
-               "1) \"Load Folder...\" to load all images (or \"Open Image...\" for one).\r\n"
-               "2) Optionally drag a rectangle on the preview to set an ROI.\r\n"
-               "3) Click \"Inspect\" to decode the current image (ROI only if set) and advance.\r\n"
+               "1) \"Open Image...\"  — load a single image (use Decode to decode it).\r\n"
+               "   \"Load Folder...\" — load a folder; first image appears in preview.\r\n"
+               "2) ← Prev / Next → — step through folder images; each is auto-decoded.\r\n"
+               "3) Decode  — decode the currently displayed image (respects ROI if set).\r\n"
+               "4) Inspect — run a timed batch pass over all loaded folder images.\r\n"
+               "   Drag on the preview to set an ROI (decoded region only).\r\n"
                "Type defaults to Any; results show timing and DataMatrix grading.")
             : g_api.loadError;
         SetResults(banner);
@@ -877,8 +1024,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_roiImg = r; g_roiValid = true;
             }
             UpdateRoiStatus();
-    InvalidatePreview(hwnd);
-            if (g_roiValid) DoDecodeCurrent();
+            InvalidatePreview(hwnd);
+            // ROI is now set; user clicks Decode (or Prev/Next) to decode with it.
         }
         return 0;
     case WM_COMMAND:
@@ -886,14 +1033,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_OPEN:       DoOpenImage(hwnd); break;
         case IDC_LOADFOLDER: DoLoadFolder(hwnd); break;
         case IDC_INSPECT:    DoInspect(hwnd); break;
+        case IDC_PREV:       DoPrev(hwnd); break;
+        case IDC_NEXT:       DoNext(hwnd); break;
+        case IDC_DECODE:     DoDecodeCurrent(); break;
         case IDC_CLEARROI:
-            g_roiValid = false; UpdateRoiStatus();
-    InvalidatePreview(hwnd);
-            if (!g_curBgra.empty()) DoDecodeCurrent();
+            g_roiValid = false;
+            UpdateRoiStatus();
+            InvalidatePreview(hwnd);
+            // ROI cleared; user clicks Decode to re-decode with full image.
             break;
         case IDC_TYPE:
         case IDC_PRESET:
-            if (HIWORD(wp) == CBN_SELCHANGE && !g_curBgra.empty()) DoDecodeCurrent();
+            // Combo changes no longer auto-decode; click Decode to apply the new setting.
             break;
         }
         return 0;
@@ -926,7 +1077,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     wc.lpszClassName = L"VisionBarcodeGuiWnd";
     RegisterClassW(&wc);
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"VisionBarcode GUI  v1.3.0  build 2026-06-09  [bulk-tiling]",
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"VisionBarcode GUI  v1.4.0  build 2026-06-11  [prev/next/decode]",
                                 // CLIPCHILDREN/SIBLINGS keep the back-buffer blit from
                                 // painting over the child controls -> no flicker.
                                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
